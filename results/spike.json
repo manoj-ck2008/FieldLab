@@ -1,0 +1,41 @@
+{
+  "input": "synthetic-spike.csv",
+  "runs": [
+    {
+      "block_width": 1,
+      "cells": 81,
+      "estimated": 49,
+      "abstentions": 32,
+      "paired_MAE": {
+        "median": 2.2416494902040838,
+        "nearest": 2.186007857346939,
+        "inverse_square": 1.3513277392115106,
+        "kriging": 1.7079192022733287
+      },
+      "paired_max_error": {
+        "median": 25.72459449,
+        "nearest": 26.543029509999997,
+        "inverse_square": 25.434594741269507,
+        "kriging": 25.025479296657636
+      }
+    },
+    {
+      "block_width": 2,
+      "cells": 81,
+      "estimated": 36,
+      "abstentions": 45,
+      "paired_MAE": {
+        "median": 2.636201404444443,
+        "nearest": 1.4638770680555537,
+        "inverse_square": 1.695127878184292,
+        "kriging": 2.4262955061697444
+      },
+      "paired_max_error": {
+        "median": 25.68595062,
+        "nearest": 24.164846649999994,
+        "inverse_square": 25.33621851422523,
+        "kriging": 25.04203618058331
+      }
+    }
+  ]
+}

@@ -1,0 +1,41 @@
+{
+  "input": "synthetic-smooth.csv",
+  "runs": [
+    {
+      "block_width": 1,
+      "cells": 81,
+      "estimated": 49,
+      "abstentions": 32,
+      "paired_MAE": {
+        "median": 1.7314454085714308,
+        "nearest": 1.1996875859183673,
+        "inverse_square": 0.775811829931179,
+        "kriging": 0.04865829721591611
+      },
+      "paired_max_error": {
+        "median": 3.8619104899999996,
+        "nearest": 1.7989274199999983,
+        "inverse_square": 1.6562865157681017,
+        "kriging": 0.13755077350819533
+      }
+    },
+    {
+      "block_width": 2,
+      "cells": 81,
+      "estimated": 36,
+      "abstentions": 45,
+      "paired_MAE": {
+        "median": 1.9417569599999984,
+        "nearest": 0.815830031944443,
+        "inverse_square": 1.0385470912840966,
+        "kriging": 0.1326841587693352
+      },
+      "paired_max_error": {
+        "median": 4.045276940000001,
+        "nearest": 1.7209213600000055,
+        "inverse_square": 1.889693101421912,
+        "kriging": 0.2632952088038252
+      }
+    }
+  ]
+}

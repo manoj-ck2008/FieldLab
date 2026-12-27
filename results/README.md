@@ -1,0 +1,7 @@
+# Recorded software evidence
+
+- `host.txt` contains the native, independent-reference and scenario suite. AddressSanitizer and UndefinedBehaviorSanitizer ran with leak detection off. LeakSanitizer failed under the tracing environment and remains pending.
+- `bench.json` contains five runs, 301 timed batches per run after 40 warm-up calls. See `tools/bench.cpp` for workloads and `tools/bench_runs.py` for aggregation. The CPU reported AMD EPYC 9V74, x86-64. Shared virtual host. No CPU pinning. GCC 14.2.0, release flags from the Makefile. These are arithmetic timings, not sensor latency.
+- `smooth.json` and `spike.json` are produced by `tools/survey.py`. The same generated grid is used except for a hidden 25-unit spike. All methods are compared on the native estimator’s eligible subset. The cells sharing one grid are correlated.
+- `samples/synthetic-viewer.csv` is the converted tone50 fixture. Regenerate the other four inputs using `python3 tools/synthetic.py` in the archive root. All saved software evidence uses generated inputs. No phone build, video validation, calibrated radiation measurements or handset benchmark are represented.
+- The original browser lab's pure JavaScript parser and numerical functions were also checked on the converted fixture. Both implementations accepted 2,000 events at about 200/s and produced 1.000 µT RMS at 50 Hz. This checked the arithmetic in Node, with no on-device browser claim.
