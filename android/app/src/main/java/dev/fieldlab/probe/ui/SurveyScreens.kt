@@ -198,32 +198,34 @@ fun StartScreen(
         LabCard(title = "Explore & manage ($visitCount saved visits)") {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = { onNavigate(AppScreen.MAP) }, modifier = Modifier.weight(1f)) {
-                    Text("Map")
+                    Text("Map", maxLines = 1)
                 }
                 OutlinedButton(onClick = { onNavigate(AppScreen.COMPARE) }, modifier = Modifier.weight(1f)) {
-                    Text("Compare")
-                }
-                OutlinedButton(onClick = { onNavigate(AppScreen.HISTORY) }, modifier = Modifier.weight(1f)) {
-                    Text("History")
+                    Text("Compare", maxLines = 1)
                 }
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { onNavigate(AppScreen.WIFI) }, modifier = Modifier.weight(1f)) {
-                    Text("Wi-Fi")
+                OutlinedButton(onClick = { onNavigate(AppScreen.HISTORY) }, modifier = Modifier.weight(1f)) {
+                    Text("History", maxLines = 1)
                 }
+                OutlinedButton(onClick = { onNavigate(AppScreen.WIFI) }, modifier = Modifier.weight(1f)) {
+                    Text("Wi-Fi", maxLines = 1)
+                }
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = { onNavigate(AppScreen.CONTEXT) }, modifier = Modifier.weight(1f)) {
-                    Text("Lux")
+                    Text("Lux", maxLines = 1)
                 }
                 OutlinedButton(onClick = { onNavigate(AppScreen.DIARY) }, modifier = Modifier.weight(1f)) {
-                    Text("Diary")
+                    Text("Diary", maxLines = 1)
                 }
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = { onNavigate(AppScreen.OPTICS) }, modifier = Modifier.weight(1f)) {
-                    Text("Camera")
+                    Text("Camera", maxLines = 1)
                 }
                 OutlinedButton(onClick = { onNavigate(AppScreen.EVIDENCE) }, modifier = Modifier.weight(1f)) {
-                    Text("Evidence")
+                    Text("Evidence", maxLines = 1)
                 }
             }
         }
