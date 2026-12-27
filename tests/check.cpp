@@ -41,6 +41,51 @@ int main(){
     CHECK(run(a).gate==Gate::repeats);CHECK(run(a).total_uT==5);
     CHECK(run(std::vector<Sample>{}).gate==Gate::invalid);
     CHECK(run(std::vector<Sample>(capacity+1)).gate==Gate::invalid);
+
+    // P02 v2 ABI, quantiles, independent quality flags, and frequency cache key checks.
+    auto a2=gen();
+    auto r1=analyse(a2,*w,false);
+    auto r2=analyse_v2(a2,*w,false);
+    CHECK(r2.status==BridgeStatus::ok);
+    CHECK(r2.gate==r1.gate);
+    CHECK(r2.count==a2.size());
+    CHECK(r2.blocks==r1.blocks);
+    CHECK(r2.rate_hz==r1.rate_hz);
+    CHECK(r2.total_uT==r1.total_uT);
+    CHECK(r2.fit_uT==r1.fit_uT);
+    CHECK((r2.presence_mask & presence::fit_50hz)!=0);
+    CHECK((r2.presence_mask & presence::slow_quantiles)!=0);
+    CHECK(r2.total_q10_uT<=r2.total_uT && r2.total_uT<=r2.total_q90_uT);
+    CHECK(r2.total_mad_uT>=0.0);
+    auto enc=encode_v2(r2);
+    CHECK(enc.size()==abi_v2_slots && enc[0]==2.0 && enc[1]==0.0 && enc[3]==0.0);
+    // Multiple simultaneous failure flags preserved independently.
+    auto combo=gen(100); combo[5].accuracy=0; combo.resize(400);
+    auto rc=analyse_v2(combo,*w);
+    CHECK(rc.gate==Gate::unreliable);
+    CHECK((rc.quality_flags & quality_bits::unreliable)!=0);
+    CHECK((rc.quality_flags & quality_bits::slow)!=0);
+    CHECK((rc.quality_flags & quality_bits::too_short)!=0);
+    CHECK((rc.presence_mask & presence::fit_50hz)==0);
+    auto encc=encode_v2(rc);
+    CHECK(std::isnan(encc[19]));
+    // Bad count status codes.
+    CHECK(analyse_v2(std::vector<Sample>(4),*w).status==BridgeStatus::bad_count);
+    CHECK(analyse_v2(std::vector<Sample>(capacity+1),*w).status==BridgeStatus::bad_count);
+    // Frequency cache key rejects reusing a 50 Hz plan for 60 Hz.
+    Projection pkey;
+    CHECK(pkey.build(std::span(a2).first(400),50.0));
+    CHECK(pkey.matches(std::span(a2).first(400),50.0));
+    CHECK(!pkey.matches(std::span(a2).first(400),60.0));
+    // Boundary counts 5 and 8192.
+    std::vector<Sample> s5(5);
+    for(int i=0;i<5;++i) s5[i]={i*5'000'000LL,0.f,0.f,0.f,3};
+    auto r5=analyse_v2(s5,*w);
+    CHECK(r5.status==BridgeStatus::ok && r5.gate==Gate::repeats && r5.total_uT==0.0);
+    std::vector<Sample> s8192(capacity);
+    for(std::size_t i=0;i<capacity;++i) s8192[i]={static_cast<std::int64_t>(i)*5'000'000LL,1.f,0.f,0.f,3};
+    CHECK(analyse_v2(s8192,*w).status==BridgeStatus::ok);
+
     auto m=std::make_unique<Map>();
     std::vector<Point> p={{1,0,10},{1,2,10},{0,1,10},{2,1,10}};
     CHECK(m->fit(p));auto est=m->predict(1,1);
