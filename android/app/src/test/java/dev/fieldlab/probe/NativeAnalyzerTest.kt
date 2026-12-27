@@ -25,6 +25,7 @@ private class FakeTransport(
     override fun analyseV1(buffer: ByteBuffer, count: Int): DoubleArray? = v1Out
     override fun analyseMagV2(expectedVersion: Int, buffer: ByteBuffer, count: Int, reuse: Boolean): DoubleArray? = v2Out
     override fun analyseMagV2Flags(expectedVersion: Int, buffer: ByteBuffer, count: Int): Int = v2Flags
+    override fun analyseOptics(width: Int, height: Int, ref: FloatArray, quiet: FloatArray, test: FloatArray): DoubleArray? = null
 }
 
 class NativeAnalyzerTest {

@@ -8,6 +8,7 @@ interface NativeTransport {
     fun analyseV1(buffer: ByteBuffer, count: Int): DoubleArray?
     fun analyseMagV2(expectedVersion: Int, buffer: ByteBuffer, count: Int, reuse: Boolean): DoubleArray?
     fun analyseMagV2Flags(expectedVersion: Int, buffer: ByteBuffer, count: Int): Int
+    fun analyseOptics(width: Int, height: Int, ref: FloatArray, quiet: FloatArray, test: FloatArray): DoubleArray?
 }
 
 /**
@@ -40,6 +41,13 @@ object NativeBridge : NativeTransport {
         buffer: ByteBuffer,
         count: Int
     ): Int
+    private external fun analyseOpticsNative(
+        width: Int,
+        height: Int,
+        ref: FloatArray,
+        quiet: FloatArray,
+        test: FloatArray
+    ): DoubleArray?
 
     override fun abiInfo(): IntArray? = if (!loaded) null else try {
         abiInfoNative()
@@ -72,5 +80,17 @@ object NativeBridge : NativeTransport {
         analyseMagV2FlagsNative(expectedVersion, buffer, count)
     } catch (_: UnsatisfiedLinkError) {
         -1
+    }
+
+    override fun analyseOptics(
+        width: Int,
+        height: Int,
+        ref: FloatArray,
+        quiet: FloatArray,
+        test: FloatArray
+    ): DoubleArray? = if (!loaded) null else try {
+        analyseOpticsNative(width, height, ref, quiet, test)
+    } catch (_: UnsatisfiedLinkError) {
+        null
     }
 }

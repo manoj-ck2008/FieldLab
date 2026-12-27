@@ -6,6 +6,7 @@
 #include <memory>
 #include <new>
 #include "fieldlab.hpp"
+#include "optics.hpp"
 
 namespace {
 fieldlab::BridgeStatus copy_direct_samples(
@@ -125,4 +126,60 @@ Java_dev_fieldlab_probe_nativecore_NativeBridge_analyseMagV2FlagsNative(
     const auto r = analyse_v2({typed.get(), static_cast<std::size_t>(count)}, *work, true);
     if (r.status != BridgeStatus::ok) return -1;
     return static_cast<jint>(r.quality_flags);
+}
+
+// Paired optical displacement comparison via core/optics.hpp (P08.05-P08.06).
+// Inputs are 3 identical-geometry grayscale float32 crops of size width * height.
+// Returns [status, matchedCentralCount, quietP90Px, testP90Px, deltaP90Px, centralRejectedFrac,
+//          quietEdgeP90Px, testEdgeP90Px, refMeanLuma, quietMeanLuma, testMeanLuma,
+//          refRowDiffVar, testRowDiffVar, refColDiffVar, testColDiffVar,
+//          testAffine0, testAffine1, testAffine2, testAffine3, testAffine4, testAffine5]
+extern "C" JNIEXPORT jdoubleArray JNICALL
+Java_dev_fieldlab_probe_nativecore_NativeBridge_analyseOpticsNative(
+    JNIEnv* env, jobject, jint width, jint height,
+    jfloatArray refArr, jfloatArray quietArr, jfloatArray testArr) {
+    using namespace fieldlab::optics;
+    std::array<jdouble, 21> out{};
+    out[0] = static_cast<jdouble>(ComparisonStatus::invalid_input);
+    if (width < 60 || height < 60 || width > 2048 || height > 2048 || !refArr || !quietArr || !testArr) {
+        return make_double_array(env, out.data(), static_cast<jsize>(out.size()));
+    }
+    const auto n = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
+    if (static_cast<std::size_t>(env->GetArrayLength(refArr)) != n ||
+        static_cast<std::size_t>(env->GetArrayLength(quietArr)) != n ||
+        static_cast<std::size_t>(env->GetArrayLength(testArr)) != n) {
+        out[0] = static_cast<jdouble>(ComparisonStatus::geometry_mismatch);
+        return make_double_array(env, out.data(), static_cast<jsize>(out.size()));
+    }
+    GrayCrop ref{width, height, std::vector<float>(n)};
+    GrayCrop quiet{width, height, std::vector<float>(n)};
+    GrayCrop test{width, height, std::vector<float>(n)};
+    env->GetFloatArrayRegion(refArr, 0, static_cast<jsize>(n), ref.luma.data());
+    env->GetFloatArrayRegion(quietArr, 0, static_cast<jsize>(n), quiet.luma.data());
+    env->GetFloatArrayRegion(testArr, 0, static_cast<jsize>(n), test.luma.data());
+    const auto res = compare_pair(ref, quiet, test);
+    out = {
+        static_cast<jdouble>(res.status),
+        static_cast<jdouble>(res.matched_central_count),
+        res.quiet_p90_px,
+        res.test_p90_px,
+        res.delta_p90_px,
+        res.central_rejected_fraction,
+        res.quiet.edge_p90_px,
+        res.test.edge_p90_px,
+        res.ref_luma.mean_luma,
+        res.quiet_luma.mean_luma,
+        res.test_luma.mean_luma,
+        res.ref_luma.row_diff_var,
+        res.test_luma.row_diff_var,
+        res.ref_luma.col_diff_var,
+        res.test_luma.col_diff_var,
+        res.test.affine[0],
+        res.test.affine[1],
+        res.test.affine[2],
+        res.test.affine[3],
+        res.test.affine[4],
+        res.test.affine[5]
+    };
+    return make_double_array(env, out.data(), static_cast<jsize>(out.size()));
 }

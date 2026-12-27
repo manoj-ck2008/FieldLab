@@ -1,6 +1,8 @@
 package dev.fieldlab.probe
 
+import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import dev.fieldlab.probe.capture.CameraInventory
 import dev.fieldlab.probe.nativecore.NativeAnalyzer
 import dev.fieldlab.probe.nativecore.NativeBridge
 import dev.fieldlab.probe.nativecore.QualityBits
@@ -134,5 +136,44 @@ class NativeBridgeInstrumentedTest {
         val r8192 = analyzer.analyseBufferV2(b8192, 8192)
         assertEquals(FailureCategory.NONE, r8192.failure)
         assertEquals(8192, r8192.eventCount)
+    }
+
+    @Test
+    fun opticsJniAndCameraInventoryWorkOnDevice() {
+        val w = 320
+        val h = 320
+        fun makeImg(dx: Double, dy: Double, localAmp: Double): FloatArray {
+            val out = FloatArray(w * h)
+            for (y in 0 until h) {
+                for (x in 0 until w) {
+                    val ddx = x - 160.0
+                    val ddy = y - 160.0
+                    val g = if (localAmp > 0.0) kotlin.math.exp(-(ddx * ddx + ddy * ddy) / (2.0 * 35.0 * 35.0)) else 0.0
+                    val sx = x + dx + localAmp * g
+                    val sy = y + dy + localAmp * 0.6 * g
+                    val v = 128.0 + 28.0 * sin(0.57 * sx + 0.19 * sy) + 24.0 * cos(0.41 * sy - 0.31 * sx) +
+                        18.0 * sin(0.93 * sx - 0.77 * sy) + 15.0 * cos(1.13 * sx + 0.89 * sy)
+                    out[y * w + x] = v.coerceIn(5.0, 250.0).toFloat()
+                }
+            }
+            return out
+        }
+        val ref = makeImg(0.0, 0.0, 0.0)
+        val same = NativeBridge.analyseOptics(w, h, ref, ref, ref)
+        assertNotNull(same)
+        assertEquals(0.0, same!![0], 0.0) // ComparisonStatus::ok
+        assertEquals(121.0, same[1], 0.0) // all central patches valid
+        assertTrue(same[4] < 1e-5)        // delta P90 ~ 0
+
+        val local = makeImg(0.0, 0.0, 0.9)
+        val locRes = NativeBridge.analyseOptics(w, h, ref, ref, local)
+        assertNotNull(locRes)
+        assertEquals(0.0, locRes!![0], 0.0)
+        assertTrue(locRes[4] > 0.25)      // clear local residual above quiet baseline!
+
+        // Camera2 inventory runs without crashing or needing CAMERA permission.
+        val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val lenses = CameraInventory.enumerate(ctx)
+        assertNotNull(lenses)
     }
 }
