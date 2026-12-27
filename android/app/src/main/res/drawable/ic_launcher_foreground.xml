@@ -1,0 +1,17 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Minimalist 3x3 measured room grid with centre reference ring -->
+    <path android:fillColor="#E9F2F0" android:pathData="M33,33m-5,0a5,5 0 1,0 10,0a5,5 0 1,0 -10,0"/>
+    <path android:fillColor="#E9F2F0" android:pathData="M54,33m-5,0a5,5 0 1,0 10,0a5,5 0 1,0 -10,0"/>
+    <path android:fillColor="#89C4BD" android:pathData="M75,33m-5,0a5,5 0 1,0 10,0a5,5 0 1,0 -10,0"/>
+    <path android:fillColor="#E9F2F0" android:pathData="M33,54m-5,0a5,5 0 1,0 10,0a5,5 0 1,0 -10,0"/>
+    <path android:strokeColor="#F3B860" android:strokeWidth="3.5" android:fillColor="#00000000"
+        android:pathData="M54,54m-7.5,0a7.5,7.5 0 1,0 15,0a7.5,7.5 0 1,0 -15,0"/>
+    <path android:fillColor="#E9F2F0" android:pathData="M75,54m-5,0a5,5 0 1,0 10,0a5,5 0 1,0 -10,0"/>
+    <path android:fillColor="#89C4BD" android:pathData="M33,75m-5,0a5,5 0 1,0 10,0a5,5 0 1,0 -10,0"/>
+    <path android:fillColor="#E9F2F0" android:pathData="M54,75m-5,0a5,5 0 1,0 10,0a5,5 0 1,0 -10,0"/>
+    <path android:fillColor="#E9F2F0" android:pathData="M75,75m-5,0a5,5 0 1,0 10,0a5,5 0 1,0 -10,0"/>
+</vector>
