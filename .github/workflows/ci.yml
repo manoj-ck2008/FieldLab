@@ -19,7 +19,7 @@ jobs:
         compiler: [g++, clang++]
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install toolchain and NumPy
         run: |
@@ -41,22 +41,20 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK, NDK, and CMake
-        uses: android-actions/setup-android@v3
-
-      - name: Install pinned Android components
+      - name: Install pinned Android SDK, NDK, and CMake
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager \
-            "platforms;android-37" \
+          SDKMGR="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMGR" --licenses > /dev/null || true
+          "$SDKMGR" --install \
+            "platforms;android-37.0" \
             "build-tools;36.0.0" \
             "ndk;28.2.13676358" \
             "cmake;3.22.1"
