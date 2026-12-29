@@ -8,3 +8,4 @@ __pycache__/
 captures/
 *.keystore
 *.jks
+local.signing.properties

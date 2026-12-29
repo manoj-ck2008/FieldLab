@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -11,8 +13,8 @@ android {
         applicationId = "dev.fieldlab.probe"
         minSdk = 31
         targetSdk = 37
-        versionCode = 2
-        versionName = "0.2.0-local-rc"
+        versionCode = 3
+        versionName = "0.3.0-local-rc"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
@@ -32,13 +34,22 @@ android {
     }
     signingConfigs {
         // Explicit local test keystore only (never a production release key).
+        // Credentials loaded from gitignored local.signing.properties or environment variables.
         val localKey = file("${rootDir}/local-test.jks")
-        if (localKey.exists()) {
+        val signingPropsFile = file("${rootDir}/local.signing.properties")
+        val props = Properties()
+        if (signingPropsFile.exists()) {
+            signingPropsFile.inputStream().use { props.load(it) }
+        }
+        val ksPass = System.getenv("FIELDLAB_LOCAL_KS_PASS") ?: props.getProperty("storePassword")
+        val keyPass = System.getenv("FIELDLAB_LOCAL_KEY_PASS") ?: props.getProperty("keyPassword")
+        val alias = System.getenv("FIELDLAB_LOCAL_KEY_ALIAS") ?: props.getProperty("keyAlias")
+        if (localKey.exists() && !ksPass.isNullOrBlank() && !keyPass.isNullOrBlank() && !alias.isNullOrBlank()) {
             create("localTest") {
                 storeFile = localKey
-                storePassword = System.getenv("FIELDLAB_LOCAL_KS_PASS") ?: "fieldlab-local-test"
-                keyAlias = "fieldlab-local-test"
-                keyPassword = System.getenv("FIELDLAB_LOCAL_KEY_PASS") ?: "fieldlab-local-test"
+                storePassword = ksPass
+                keyAlias = alias
+                keyPassword = keyPass
             }
         }
     }
