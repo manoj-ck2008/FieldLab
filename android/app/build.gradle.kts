@@ -13,8 +13,8 @@ android {
         applicationId = "dev.fieldlab.probe"
         minSdk = 31
         targetSdk = 37
-        versionCode = 3
-        versionName = "0.3.0-local-rc"
+        versionCode = 4
+        versionName = "0.3.1-local-rc"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
