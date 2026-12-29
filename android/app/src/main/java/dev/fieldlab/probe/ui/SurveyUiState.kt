@@ -3,6 +3,7 @@ package dev.fieldlab.probe.ui
 import dev.fieldlab.probe.capture.CapabilityInfo
 import dev.fieldlab.probe.capture.CameraLensInventory
 import dev.fieldlab.probe.capture.LuxReading
+import dev.fieldlab.probe.capture.OpticalSessionSnapshot
 import dev.fieldlab.probe.capture.WifiLiveState
 import dev.fieldlab.probe.data.ChannelObservationRecord
 import dev.fieldlab.probe.data.ConfirmedExportPreview
@@ -72,6 +73,7 @@ sealed interface UiEffect {
     data class LaunchExportPicker(override val id: Long, val suggestedName: String) : UiEffect
     data class LaunchImportPicker(override val id: Long) : UiEffect
     data class OpenProbeActivity(override val id: Long) : UiEffect
+    data class RequestCameraPermission(override val id: Long, val cameraId: String?) : UiEffect
 }
 
 /**
@@ -119,6 +121,8 @@ data class SurveyUiState(
     val luxState: LuxReading = LuxReading(false, null, null, null, null, null, false, "not_started"),
     val evidenceCards: List<EvidenceCard> = emptyList(),
     val nextPointRecommendation: NextPointRecommendation? = null,
+    val cameraCaptureVariantEnabled: Boolean = false,
+    val opticalSnapshot: OpticalSessionSnapshot? = null,
     val opticsSelfTestOutput: String? = null,
     val selectedExportVisitIds: Set<String> = emptySet(),
     val selectedExportDiaryIds: Set<String> = emptySet(),

@@ -33,6 +33,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -421,14 +422,21 @@ fun SetupScreen(
                         if (clean.isNotEmpty()) { onCreateRoom(clean, true, 3); newRoomAlias = "" }
                     },
                     modifier = Modifier.weight(1f)
-                ) { Text("New 3x3 grid", maxLines = 1) }
+                ) { Text("New 3x3", maxLines = 1) }
+                OutlinedButton(
+                    onClick = {
+                        val clean = newRoomAlias.trim()
+                        if (clean.isNotEmpty()) { onCreateRoom(clean, true, 9); newRoomAlias = "" }
+                    },
+                    modifier = Modifier.weight(1f).testTag("create_dense_9x9_room")
+                ) { Text("New 9x9", maxLines = 1) }
                 OutlinedButton(
                     onClick = {
                         val clean = newRoomAlias.trim()
                         if (clean.isNotEmpty()) { onCreateRoom(clean, false, 0); newRoomAlias = "" }
                     },
                     modifier = Modifier.weight(1f)
-                ) { Text("New landmarks", maxLines = 1) }
+                ) { Text("Landmarks", maxLines = 1) }
             }
             if (selectedRoom != null && !selectedRoom.isGrid) {
                 OutlinedTextField(
@@ -453,8 +461,7 @@ fun SetupScreen(
                 RouteKind.FORWARD to "Forward 11",
                 RouteKind.REVERSE to "Reverse 11",
                 RouteKind.QUICK_ABA to "A-B-A",
-                RouteKind.LANDMARKS to "Landmarks",
-                RouteKind.DENSE_5X5 to "Dense 5x5"
+                RouteKind.LANDMARKS to "Landmarks"
             )
             modes.chunked(3).forEach { row ->
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -470,10 +477,30 @@ fun SetupScreen(
                     }
                 }
             }
+            Text(
+                "Engineering dense survey controls (measured-only; validates all coordinates & bumps geometry rev if grid size changes):",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf(RouteKind.DENSE_5X5 to "Dense 5x5", RouteKind.DENSE_9X9 to "Dense 9x9").forEach { (kind, lbl) ->
+                    val active = routeKind == kind
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (active) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag(if (kind == RouteKind.DENSE_9X9) "route_dense_9x9" else "route_dense_5x5")
+                            .clickable { onSelectRouteKind(kind) }
+                    ) {
+                        Text(lbl, Modifier.padding(horizontal = 6.dp, vertical = 6.dp), style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                    }
+                }
+            }
             if (routeKind != RouteKind.SINGLE) {
                 OutlinedButton(
                     onClick = { onStartPass(routeKind) },
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth().testTag("create_pass_button")
                 ) {
                     Text("Create new ${routeKind.wireName} pass")
                 }
@@ -506,6 +533,24 @@ fun SetupScreen(
                             TextButton(onClick = { onSelectAbaPoints(abaPointAId, p.pointId) }) {
                                 Text((if (p.pointId == abaPointBId) "[B] " else "") + p.label)
                             }
+                        }
+                    }
+                }
+            } else if (points.size > 25) {
+                Text(
+                    "Dense grid active (${points.size} validated coordinates). Use guided pass stops above or pick a cell below:",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                points.take(18).chunked(6).forEach { row ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        row.forEach { pt ->
+                            val sel = pt.pointId == selectedPointId
+                            OutlinedButton(
+                                onClick = { onSelectPoint(pt.pointId, pt.label) },
+                                modifier = Modifier.weight(1f),
+                                border = BorderStroke(if (sel) 2.dp else 1.dp, if (sel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline)
+                            ) { Text(pt.label, maxLines = 1, style = MaterialTheme.typography.labelSmall) }
                         }
                     }
                 }

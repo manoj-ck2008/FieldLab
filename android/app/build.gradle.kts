@@ -18,6 +18,19 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
+    flavorDimensions += "capabilities"
+    productFlavors {
+        create("core") {
+            dimension = "capabilities"
+            buildConfigField("boolean", "CAMERA_CAPTURE_ENABLED", "false")
+        }
+        create("optics") {
+            dimension = "capabilities"
+            applicationIdSuffix = ".optics"
+            versionNameSuffix = "-optics"
+            buildConfigField("boolean", "CAMERA_CAPTURE_ENABLED", "true")
+        }
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

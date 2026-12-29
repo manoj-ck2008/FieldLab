@@ -1,6 +1,8 @@
 package dev.fieldlab.probe
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
 import android.hardware.SensorManager
 import android.net.ConnectivityManager
@@ -27,9 +29,11 @@ import androidx.compose.ui.Modifier
 import dev.fieldlab.probe.capture.AndroidCapabilitiesReader
 import dev.fieldlab.probe.capture.AndroidMonotonicClock
 import dev.fieldlab.probe.capture.AndroidSensorSource
+import dev.fieldlab.probe.capture.Camera2OpticalBackend
 import dev.fieldlab.probe.capture.CameraInventory
 import dev.fieldlab.probe.capture.HandlerScheduler
 import dev.fieldlab.probe.capture.LuxSource
+import dev.fieldlab.probe.capture.OpticalSessionController
 import dev.fieldlab.probe.capture.WifiSource
 import dev.fieldlab.probe.data.DeviceProfileSpec
 import dev.fieldlab.probe.data.DiaryStore
@@ -82,6 +86,13 @@ class FieldLabActivity : ComponentActivity() {
     private var inForeground = false
 
     private var pendingImportRetainRaw = false
+    private var pendingOpticalCameraId: String? = null
+
+    private val cameraPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val cid = pendingOpticalCameraId
+        pendingOpticalCameraId = null
+        controller.onCameraPermissionResult(granted, cid)
+    }
 
     private val exportLauncher = registerForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
         val out = uri?.let { runCatching { contentResolver.openOutputStream(it, "wt") }.getOrNull() }
@@ -140,6 +151,22 @@ class FieldLabActivity : ComponentActivity() {
             isForeground = { inForeground }
         )
 
+        lateinit var opticalController: OpticalSessionController
+        opticalController = OpticalSessionController(
+            backend = Camera2OpticalBackend(this),
+            canAcquireOptical = {
+                inForeground &&
+                    BuildConfig.CAMERA_CAPTURE_ENABLED &&
+                    coordinator.snapshot().phase == dev.fieldlab.probe.session.CapturePhase.IDLE
+            },
+            analyzer = FieldLabController::nativeOpticalAnalyzer,
+            onStateChanged = { snap ->
+                if (::controller.isInitialized) {
+                    controller.updateOpticalSnapshot(snap)
+                }
+            }
+        )
+
         controller = FieldLabController(
             visitStore = visitStore,
             passStore = passStore,
@@ -152,7 +179,9 @@ class FieldLabActivity : ComponentActivity() {
             buildVersion = BuildConfig.VERSION_NAME,
             apiLevel = Build.VERSION.SDK_INT,
             buildFamily = "${Build.MANUFACTURER}-${Build.MODEL}",
-            profileVerified = false
+            profileVerified = false,
+            cameraCaptureVariantEnabled = BuildConfig.CAMERA_CAPTURE_ENABLED,
+            opticalController = opticalController
         )
 
         ioExec.execute {
@@ -240,6 +269,15 @@ class FieldLabActivity : ComponentActivity() {
                             is UiEffect.OpenProbeActivity -> {
                                 controller.consumeEffect(eff.id)
                                 startActivity(Intent(this@FieldLabActivity, ProbeActivity::class.java))
+                            }
+                            is UiEffect.RequestCameraPermission -> {
+                                controller.consumeEffect(eff.id)
+                                if (BuildConfig.CAMERA_CAPTURE_ENABLED) {
+                                    pendingOpticalCameraId = eff.cameraId
+                                    cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                                } else {
+                                    controller.onCameraPermissionResult(false, eff.cameraId)
+                                }
                             }
                             is UiEffect.Navigate -> {
                                 controller.consumeEffect(eff.id)
@@ -398,7 +436,16 @@ class FieldLabActivity : ComponentActivity() {
 
                             AppScreen.OPTICS -> OpticsScreen(
                                 lenses = uiState.lenses,
+                                cameraCaptureVariantEnabled = uiState.cameraCaptureVariantEnabled,
+                                opticalSnapshot = uiState.opticalSnapshot,
                                 selfTestOutput = uiState.opticsSelfTestOutput,
+                                statusMessage = uiState.lastStatusMessage,
+                                onStartLiveOptics = { cid ->
+                                    val granted = checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                                    controller.requestStartLiveOptics(cid, granted)
+                                },
+                                onCompleteLiveOptics = { controller.completeLiveOpticsAcquisition() },
+                                onCancelLiveOptics = { controller.cancelLiveOptics() },
                                 onRunSelfTest = { controller.runOpticsSyntheticSelfTest() },
                                 onBack = { controller.navigate(AppScreen.START) }
                             )
@@ -496,17 +543,20 @@ class FieldLabActivity : ComponentActivity() {
     override fun onPause() {
         inForeground = false
         controller.cancelCapture("Visit cancelled when the screen lost focus.")
+        controller.onOpticalPause()
         super.onPause()
     }
 
     override fun onStop() {
         wifiSource.stop()
         luxSource.stop()
+        controller.onOpticalPause()
         super.onStop()
     }
 
     override fun onDestroy() {
         controller.cancelCapture("Activity destroyed.")
+        controller.onOpticalPause()
         analysisExec.shutdown()
         ioExec.shutdown()
         captureThread.quitSafely()

@@ -5,9 +5,14 @@ import dev.fieldlab.probe.capture.CameraLensInventory
 import dev.fieldlab.probe.capture.CaptureMode
 import dev.fieldlab.probe.capture.CaptureRequest
 import dev.fieldlab.probe.capture.LuxReading
+import dev.fieldlab.probe.capture.OpticalAnalysisSummary
+import dev.fieldlab.probe.capture.OpticalSessionConfig
+import dev.fieldlab.probe.capture.OpticalSessionController
+import dev.fieldlab.probe.capture.OpticalSessionSnapshot
 import dev.fieldlab.probe.capture.PoseSpec
 import dev.fieldlab.probe.capture.RetentionChoice
 import dev.fieldlab.probe.capture.WifiLiveState
+import dev.fieldlab.probe.capture.YCropExtraction
 import dev.fieldlab.probe.data.ConfirmedExportPreview
 import dev.fieldlab.probe.data.DeviceProfileSpec
 import dev.fieldlab.probe.data.DiaryStore
@@ -80,7 +85,9 @@ class FieldLabController(
     private val apiLevel: Int,
     private val buildFamily: String,
     private val motionPolicy: MotionPolicy = MotionPolicy(),
-    private val profileVerified: Boolean = false
+    private val profileVerified: Boolean = false,
+    private val cameraCaptureVariantEnabled: Boolean = false,
+    private val opticalController: OpticalSessionController? = null
 ) {
     private val readSeq = AtomicLong(0L)
     private val dataRev = AtomicLong(0L)
@@ -97,7 +104,9 @@ class FieldLabController(
     private val _state = MutableStateFlow(
         SurveyUiState(
             nativeAvailable = analyzer.isAvailable(),
-            captureSnapshot = coordinator.snapshot()
+            captureSnapshot = coordinator.snapshot(),
+            cameraCaptureVariantEnabled = cameraCaptureVariantEnabled,
+            opticalSnapshot = opticalController?.snapshot()
         )
     )
     val state: StateFlow<SurveyUiState> = _state.asStateFlow()
@@ -177,10 +186,70 @@ class FieldLabController(
     }
 
     fun navigate(screen: AppScreen) {
+        if (_state.value.screen == AppScreen.OPTICS && screen != AppScreen.OPTICS) {
+            opticalController?.onPause()
+        }
         _state.update { it.copy(screen = screen, interruptedDraftNotice = null) }
         if (screen == AppScreen.MAP || screen == AppScreen.COMPARE || screen == AppScreen.HISTORY || screen == AppScreen.EVIDENCE || screen == AppScreen.CONTEXT) {
             reloadWorkspace()
         }
+    }
+
+    fun updateOpticalSnapshot(snapshot: OpticalSessionSnapshot) {
+        uiDispatcher(Runnable {
+            _state.update { it.copy(opticalSnapshot = snapshot) }
+        })
+    }
+
+    fun requestStartLiveOptics(cameraId: String?, hasCameraPermission: Boolean) {
+        if (!cameraCaptureVariantEnabled || opticalController == null) {
+            postStatus("Live camera acquisition is disabled in the permission-minimal core build. Install the optics variant.")
+            return
+        }
+        if (!hasCameraPermission) {
+            _effect.value = UiEffect.RequestCameraPermission(effectSeq.incrementAndGet(), cameraId)
+            return
+        }
+        startLiveOpticsNow(cameraId)
+    }
+
+    fun onCameraPermissionResult(granted: Boolean, cameraId: String?) {
+        if (!granted) {
+            opticalController?.onPermissionRevoked()
+            postStatus("Camera permission denied. Core magnetic and survey workflows remain available.")
+            return
+        }
+        startLiveOpticsNow(cameraId)
+    }
+
+    private fun startLiveOpticsNow(cameraId: String?) {
+        val oc = opticalController ?: return
+        ioExecutor(Runnable {
+            val started = oc.start(OpticalSessionConfig(cameraId = cameraId))
+            if (!started) {
+                val snap = oc.snapshot()
+                postStatus("Live optical start rejected: ${snap.failureReason ?: snap.state.name}")
+            }
+        })
+    }
+
+    fun completeLiveOpticsAcquisition() {
+        val oc = opticalController ?: return
+        ioExecutor(Runnable {
+            val ok = oc.completeAcquisition()
+            if (!ok) {
+                postStatus("Live optical analysis unavailable in state ${oc.snapshot().state.name}.")
+            }
+        })
+    }
+
+    fun cancelLiveOptics(reason: String = "cancelled_by_user") {
+        opticalController?.cancel(reason)
+        postStatus("Live optical session cancelled ($reason).")
+    }
+
+    fun onOpticalPause() {
+        opticalController?.onPause()
     }
 
     fun updateWifiState(wifi: WifiLiveState) {
@@ -463,13 +532,68 @@ class FieldLabController(
                     PassReducer.planQuickAba(pA, pB)
                 }
                 RouteKind.LANDMARKS -> PassReducer.planLandmarks(pts, pts.firstOrNull { it.role == "reference" })
-                RouteKind.DENSE_5X5 -> {
-                    val densePts = if (pts.size < 25) visitStore.ensureDenseGrid(rm.roomId, rm.currentGeometryRev, 5) else pts
-                    PassReducer.planDenseGrid(5, densePts)
-                }
-                RouteKind.DENSE_9X9 -> {
-                    val densePts = if (pts.size < 81) visitStore.ensureDenseGrid(rm.roomId, rm.currentGeometryRev, 9) else pts
-                    PassReducer.planDenseGrid(9, densePts)
+                RouteKind.DENSE_5X5, RouteKind.DENSE_9X9 -> {
+                    val size = if (routeKind == RouteKind.DENSE_9X9) 9 else 5
+                    if (!rm.isGrid) {
+                        postStatus("Dense ${size}x${size} pass requires a grid room; create a grid room instead of mixing with landmarks.")
+                        return@Runnable
+                    }
+                    val existingCoords = pts.mapNotNull { p -> if (p.x != null && p.y != null) p.x to p.y else null }.toSet()
+                    val expectedCoords = buildSet {
+                        for (y in 0 until size) for (x in 0 until size) add(x to y)
+                    }
+                    val (targetRev, densePts) = if (pts.isEmpty()) {
+                        rm.currentGeometryRev to visitStore.ensureDenseGrid(rm.roomId, rm.currentGeometryRev, size)
+                    } else if (existingCoords == expectedCoords && pts.size == size * size) {
+                        rm.currentGeometryRev to pts
+                    } else {
+                        // Prevent incompatible geometry reuse (e.g., 3x3 vs 9x9) by creating a new geometry revision!
+                        val bumpedRev = visitStore.createGeometryRevision(rm.roomId, "dense_${size}x${size}_grid")
+                        bumpedRev to visitStore.ensureDenseGrid(rm.roomId, bumpedRev, size)
+                    }
+                    val actualCoords = densePts.mapNotNull { p -> if (p.x != null && p.y != null) p.x to p.y else null }.toSet()
+                    if (actualCoords != expectedCoords) {
+                        postStatus("Dense ${size}x${size} coordinate validation failed (${actualCoords.size}/${size * size} coordinates).")
+                        return@Runnable
+                    }
+                    val plannedDense = PassReducer.planDenseGrid(size, densePts)
+                    val createdDense = passStore.createPass(rm.roomId, targetRev, routeKind, plannedDense)
+                    val firstSt = createdDense.nextStop
+                    val firstP = densePts.firstOrNull { it.pointId == firstSt?.pointId }
+                    val guidedDenseIntent = if (firstSt != null && firstP != null) {
+                        CaptureIntent.GuidedStop(
+                            passId = createdDense.pass.passId,
+                            passRevision = createdDense.pass.revision,
+                            stopId = firstSt.stopId,
+                            roomId = rm.roomId,
+                            geometryRev = targetRev,
+                            pointId = firstP.pointId,
+                            pointLabel = firstP.label,
+                            stopOrdinal = firstSt.ordinal,
+                            totalStops = createdDense.totalStops,
+                            role = firstSt.role,
+                            direction = createdDense.pass.direction
+                        )
+                    } else null
+                    uiDispatcher(Runnable {
+                        _state.update {
+                            it.copy(
+                                selectedRoomId = rm.roomId,
+                                activePassId = createdDense.pass.passId,
+                                selectedRouteKind = routeKind,
+                                selectedPointId = firstSt?.pointId,
+                                selectedPointLabel = firstP?.label ?: it.selectedPointLabel,
+                                captureIntent = guidedDenseIntent,
+                                screen = AppScreen.SETUP
+                            )
+                        }
+                    })
+                    bumpDataAndReload(
+                        selectedRoomIdOverride = rm.roomId,
+                        activePassIdOverride = createdDense.pass.passId,
+                        status = "Created dense ${size}x${size} pass (${createdDense.totalStops} stops, rev $targetRev, measured-only)."
+                    )
+                    return@Runnable
                 }
                 else -> {
                     val target = pts.firstOrNull { it.pointId == pointIdOverride }
@@ -1345,5 +1469,32 @@ class FieldLabController(
 
     companion object {
         private const val KEEP_SENTINEL = "__KEEP__"
+
+        fun nativeOpticalAnalyzer(
+            ref: YCropExtraction,
+            quiet: YCropExtraction,
+            test: YCropExtraction
+        ): OpticalAnalysisSummary {
+            if (ref.width != quiet.width || ref.width != test.width || ref.height != quiet.height || ref.height != test.height) {
+                return OpticalAnalysisSummary(ok = false, status = "dimension_mismatch", reason = "crop_dimensions_differ")
+            }
+            val raw = NativeBridge.analyseOptics(ref.width, ref.height, ref.luma, quiet.luma, test.luma)
+                ?: return OpticalAnalysisSummary(ok = false, status = "native_unavailable", reason = "optics_jni_unavailable")
+            val statusCode = raw[0].toInt()
+            val matched = raw[1].toInt()
+            val quietP90 = raw[2]
+            val testP90 = raw[3]
+            val deltaP90 = raw[4]
+            val ok = statusCode == 0
+            return OpticalAnalysisSummary(
+                ok = ok,
+                status = if (ok) "ok" else "gate_failed:$statusCode",
+                matchedCentralCount = matched,
+                quietP90Px = quietP90,
+                testP90Px = testP90,
+                deltaP90Px = deltaP90,
+                reason = if (ok) null else "native_status_$statusCode"
+            )
+        }
     }
 }

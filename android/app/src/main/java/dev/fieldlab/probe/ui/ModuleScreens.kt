@@ -29,6 +29,8 @@ import androidx.compose.ui.unit.dp
 import dev.fieldlab.probe.capture.AudioSummaryEngine
 import dev.fieldlab.probe.capture.CameraLensInventory
 import dev.fieldlab.probe.capture.LuxReading
+import dev.fieldlab.probe.capture.OpticalSessionSnapshot
+import dev.fieldlab.probe.capture.OpticalSessionState
 import dev.fieldlab.probe.capture.WifiLiveState
 import dev.fieldlab.probe.data.ChannelObservationRecord
 import dev.fieldlab.probe.data.ConfirmedExportPreview
@@ -240,22 +242,116 @@ fun DiaryScreen(
 @Composable
 fun OpticsScreen(
     lenses: List<CameraLensInventory>,
+    cameraCaptureVariantEnabled: Boolean,
+    opticalSnapshot: OpticalSessionSnapshot?,
     selfTestOutput: String?,
+    statusMessage: String?,
+    onStartLiveOptics: (cameraId: String?) -> Unit,
+    onCompleteLiveOptics: () -> Unit,
+    onCancelLiveOptics: () -> Unit,
     onRunSelfTest: () -> Unit,
     onBack: () -> Unit
 ) {
+    var selectedCameraId by rememberSaveable { mutableStateOf<String?>(null) }
+    val activeCameraId = selectedCameraId ?: lenses.firstOrNull()?.cameraId
+    val liveState = opticalSnapshot?.state ?: OpticalSessionState.IDLE
+    val liveActive = liveState in setOf(
+        OpticalSessionState.PERMISSION,
+        OpticalSessionState.OPENING,
+        OpticalSessionState.CONFIGURING,
+        OpticalSessionState.STABILIZING,
+        OpticalSessionState.LOCKED,
+        OpticalSessionState.ACQUIRING,
+        OpticalSessionState.PROCESSING
+    )
+
     ScreenScaffold(
         title = "Camera & optical control",
-        subtitle = "No camera images saved to disk. CE4 live intervention vs sham trials pending P08.02/P08.08.",
+        subtitle = "No camera images saved to disk. Live results are kept separate from synthetic checks; refraction interpretation remains withheld pending CE4 shams.",
         onBack = onBack
     ) {
+        if (statusMessage != null) {
+            LabCard(title = "Status") {
+                Text(statusMessage, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+            }
+        }
+
+        LabCard(title = "Live Camera2 optical session (LIVE HARDWARE)") {
+            if (!cameraCaptureVariantEnabled) {
+                Text(
+                    "Core permission-minimal build: CAMERA permission is not declared. Install the optics variant to run live Camera2 acquisition.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.testTag("optics_core_disabled_notice")
+                )
+            } else {
+                Text(
+                    "Optics engineering variant: requests CAMERA permission only on explicit tap, runs foreground-only, and releases hardware on pause/cancel.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+            Text(
+                "Session state: ${liveState.name} . Clock: ${opticalSnapshot?.clockDomain?.name ?: "UNKNOWN"} . IMU align allowed: ${opticalSnapshot?.imuAlignmentAllowed ?: false} . Frames purged: ${opticalSnapshot?.framesPurged ?: true}",
+                fontFamily = FontFamily.Monospace,
+                style = MaterialTheme.typography.labelSmall,
+                modifier = Modifier.testTag("optics_live_state")
+            )
+            opticalSnapshot?.failureReason?.let { r ->
+                Text("Failure: $r", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            }
+            opticalSnapshot?.cancelReason?.let { r ->
+                Text("Cancelled: $r", style = MaterialTheme.typography.bodySmall)
+            }
+            opticalSnapshot?.matcherDiagnostics?.let { d ->
+                Text(
+                    "Matched=${d.matchedCount}, gaps=${d.timestampGapCount}, drops=${d.processingDropCount}, missingMeta=${d.missingMetadataCount}, nonMono=${d.nonMonotonicCount}, settingsMismatch=${d.settingsMismatchCount}",
+                    fontFamily = FontFamily.Monospace,
+                    style = MaterialTheme.typography.labelSmall
+                )
+            }
+            opticalSnapshot?.analysis?.let { a ->
+                Text(
+                    "LIVE CAMERA RESULT (interpretation withheld): ok=${a.ok}, status=${a.status}, reason=${a.reason ?: "none"}, matched=${a.matchedCentralCount ?: 0}, deltaP90=${a.deltaP90Px ?: "n/a"} px",
+                    fontFamily = FontFamily.Monospace,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.testTag("optics_live_result")
+                )
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = { onStartLiveOptics(activeCameraId) },
+                    enabled = cameraCaptureVariantEnabled && !liveActive,
+                    modifier = Modifier.weight(1f).testTag("optics_start_live")
+                ) { Text("Start live") }
+                OutlinedButton(
+                    onClick = onCompleteLiveOptics,
+                    enabled = cameraCaptureVariantEnabled && (liveState == OpticalSessionState.ACQUIRING || liveState == OpticalSessionState.LOCKED),
+                    modifier = Modifier.weight(1f).testTag("optics_complete_live")
+                ) { Text("Analyse") }
+                OutlinedButton(
+                    onClick = onCancelLiveOptics,
+                    enabled = cameraCaptureVariantEnabled && liveActive,
+                    modifier = Modifier.weight(1f).testTag("optics_cancel_live")
+                ) { Text("Cancel") }
+            }
+        }
+
         LabCard(title = "Camera2 capability inventory (${lenses.size} lenses)") {
             if (lenses.isEmpty()) {
                 Text("No cameras reported or inventory unavailable.")
             } else {
                 lenses.forEach { l ->
-                    Column(Modifier.padding(vertical = 4.dp)) {
-                        Text("Lens ${l.cameraId} (${l.lensFacing})", fontWeight = FontWeight.SemiBold)
+                    val chosen = l.cameraId == activeCameraId
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable { selectedCameraId = l.cameraId }
+                            .padding(vertical = 4.dp)
+                    ) {
+                        Text(
+                            (if (chosen) "[x] " else "[ ] ") + "Lens ${l.cameraId} (${l.lensFacing})",
+                            fontWeight = FontWeight.SemiBold
+                        )
                         Text(
                             "Clock: ${l.timestampSource} . 1080p YUV: ${l.supports1080pYuv} . AE lock: ${l.supportsAeLock} . AWB lock: ${l.supportsAwbLock} . AF off: ${l.supportsAfOff} . OIS: ${l.supportsOis} . EIS: ${l.supportsEis}",
                             style = MaterialTheme.typography.bodySmall,
@@ -266,7 +362,7 @@ fun OpticsScreen(
             }
         }
         LabCard(title = "Native displacement kernel self-test (SYNTHETIC FIXTURE)") {
-            Text("Exercises the real C++20 NCC + subpixel + robust affine kernel inside libfieldlab.so using generated grayscale fixtures. Does not establish physical camera sensitivity.", style = MaterialTheme.typography.bodySmall)
+            Text("Exercises the real C++20 NCC + subpixel + robust affine kernel inside libfieldlab.so using generated grayscale fixtures. Strictly separate from live camera capture.", style = MaterialTheme.typography.bodySmall)
             Button(onClick = onRunSelfTest, modifier = Modifier.fillMaxWidth()) { Text("Run synthetic kernel check") }
             if (selfTestOutput != null) {
                 Text(selfTestOutput, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
