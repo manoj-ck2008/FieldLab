@@ -196,4 +196,113 @@ class StrictJsonAndExchangeTest {
         assertArrayEquals(rawPayload, decoded)
         assertNotNull(dup)
     }
+
+    @Test
+    fun exchangeV2RejectsNonIntegralSchemaUnboundRawAndEstimatePosingAsObservation() {
+        fun zipBytes(entries: List<Pair<String, ByteArray>>): ByteArray {
+            val baos = ByteArrayOutputStream()
+            ZipOutputStream(baos).use { zos ->
+                for ((n, b) in entries) {
+                    zos.putNextEntry(ZipEntry(n))
+                    zos.write(b)
+                    zos.closeEntry()
+                }
+            }
+            return baos.toByteArray()
+        }
+
+        val rawPayload = ByteBuffer.allocate(5 * 24).order(ByteOrder.nativeOrder()).apply {
+            for (i in 0 until 5) putLong(i * 5_000_000L).putFloat(10f).putFloat(20f).putFloat(30f).putInt(3)
+        }.array()
+        val rawCsv = ExchangeCodec.formatRawCsv(rawPayload, 5)
+
+        val validSurvey = StrictJson.encode(
+            linkedMapOf(
+                "schema" to 2,
+                "visits" to listOf(
+                    linkedMapOf(
+                        "visit_id" to "v1", "room_id" to "r1", "point_id" to "p1",
+                        "start_ns" to "0", "end_ns" to "10000000000",
+                        "raw_included" to true, "raw_entry" to "raw/v1.csv"
+                    )
+                ),
+                "readings" to listOf(
+                    linkedMapOf("visit_id" to "v1", "quantity" to "magnetic_total_median", "unit" to "uT", "state" to "derived", "origin" to "derived_summary", "value" to 37.416, "reason" to null)
+                )
+            )
+        ).toByteArray(StandardCharsets.UTF_8)
+
+        val validManifest = StrictJson.encode(
+            linkedMapOf(
+                "schema" to 2,
+                "payloads" to listOf(
+                    linkedMapOf("name" to "survey.json", "bytes" to validSurvey.size.toLong(), "rows" to 1, "sha256" to RawChunkStore.sha256Hex(validSurvey)),
+                    linkedMapOf("name" to "raw/v1.csv", "bytes" to rawCsv.size.toLong(), "rows" to 5, "sha256" to RawChunkStore.sha256Hex(rawCsv))
+                )
+            )
+        ).toByteArray(StandardCharsets.UTF_8)
+
+        val (okPkg, okErr) = ExchangeCodec.readAndValidateZip(
+            ByteArrayInputStream(zipBytes(listOf("manifest.json" to validManifest, "survey.json" to validSurvey, "raw/v1.csv" to rawCsv)))
+        )
+        assertNull(okErr)
+        assertEquals(2, okPkg!!.schemaVersion)
+        assertEquals(5, okPkg.rawParsedRowCounts["raw/v1.csv"])
+
+        // Non-integral schema 2.5 rejected.
+        val badVerMan = StrictJson.encode(linkedMapOf("schema" to 2.5, "payloads" to emptyList<Any>())).toByteArray()
+        assertEquals(
+            "non_integral_or_missing_schema",
+            ExchangeCodec.readAndValidateZip(ByteArrayInputStream(zipBytes(listOf("manifest.json" to badVerMan, "survey.json" to validSurvey)))).second
+        )
+
+        // Unbound raw CSV (raw/v99.csv not declared by any visit) rejected in v2.
+        val unboundMan = StrictJson.encode(
+            linkedMapOf(
+                "schema" to 2,
+                "payloads" to listOf(
+                    linkedMapOf("name" to "survey.json", "bytes" to validSurvey.size.toLong(), "rows" to 1, "sha256" to RawChunkStore.sha256Hex(validSurvey)),
+                    linkedMapOf("name" to "raw/v1.csv", "bytes" to rawCsv.size.toLong(), "rows" to 5, "sha256" to RawChunkStore.sha256Hex(rawCsv)),
+                    linkedMapOf("name" to "raw/v99.csv", "bytes" to rawCsv.size.toLong(), "rows" to 5, "sha256" to RawChunkStore.sha256Hex(rawCsv))
+                )
+            )
+        ).toByteArray()
+        assertEquals(
+            "unbound_raw_csv_entry:raw/v99.csv",
+            ExchangeCodec.readAndValidateZip(ByteArrayInputStream(zipBytes(listOf("manifest.json" to unboundMan, "survey.json" to validSurvey, "raw/v1.csv" to rawCsv, "raw/v99.csv" to rawCsv)))).second
+        )
+
+        // Estimate posing as observed reading rejected.
+        val estPoseSurvey = String(validSurvey, StandardCharsets.UTF_8)
+            .replace("\"state\":\"derived\",\"origin\":\"derived_summary\"", "\"state\":\"observed\",\"origin\":\"spatial_estimate\"")
+            .toByteArray()
+        val estPoseMan = StrictJson.encode(
+            linkedMapOf(
+                "schema" to 2,
+                "payloads" to listOf(
+                    linkedMapOf("name" to "survey.json", "bytes" to estPoseSurvey.size.toLong(), "rows" to 1, "sha256" to RawChunkStore.sha256Hex(estPoseSurvey)),
+                    linkedMapOf("name" to "raw/v1.csv", "bytes" to rawCsv.size.toLong(), "rows" to 5, "sha256" to RawChunkStore.sha256Hex(rawCsv))
+                )
+            )
+        ).toByteArray()
+        assertEquals(
+            "estimate_or_synthetic_posing_as_observation",
+            ExchangeCodec.readAndValidateZip(ByteArrayInputStream(zipBytes(listOf("manifest.json" to estPoseMan, "survey.json" to estPoseSurvey, "raw/v1.csv" to rawCsv)))).second
+        )
+
+        // Row count mismatch in manifest rejected.
+        val badRowsMan = StrictJson.encode(
+            linkedMapOf(
+                "schema" to 2,
+                "payloads" to listOf(
+                    linkedMapOf("name" to "survey.json", "bytes" to validSurvey.size.toLong(), "rows" to 1, "sha256" to RawChunkStore.sha256Hex(validSurvey)),
+                    linkedMapOf("name" to "raw/v1.csv", "bytes" to rawCsv.size.toLong(), "rows" to 6, "sha256" to RawChunkStore.sha256Hex(rawCsv))
+                )
+            )
+        ).toByteArray()
+        assertEquals(
+            "raw_csv_row_count_mismatch:raw/v1.csv",
+            ExchangeCodec.readAndValidateZip(ByteArrayInputStream(zipBytes(listOf("manifest.json" to badRowsMan, "survey.json" to validSurvey, "raw/v1.csv" to rawCsv)))).second
+        )
+    }
 }
