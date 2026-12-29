@@ -346,4 +346,226 @@ class CaptureCoordinatorTest {
         assertEquals(FailureCategory.REGISTRATION_FAILED, coord.snapshot().failure)
         assertEquals(1, source.closeCounts[0].get())
     }
+
+    @Test
+    fun recordingProgressIsVisibleBeforeFreeze() {
+        val clock = FakeClock(100_000_000_000L)
+        val sched = ImmediateScheduler()
+        val source = FakeSource()
+        val analyzer = FakeAnalyzer()
+        val emitted = mutableListOf<CaptureSnapshot>()
+        val coord = CaptureCoordinator(
+            FakeCapabilities(), source, analyzer, clock, sched,
+            { it.run() }, { it.run() }, { it.run() }
+        )
+        coord.addListener { emitted.add(it) }
+
+        assertTrue(coord.start(req("f01-progress")))
+        val t0 = 100_000_000_000L + 2_000_000_000L
+        val sink = source.sinks[0]
+        for (i in 0 until 2400) {
+            val evNs = t0 + i * 5_000_000L
+            sink.onMagSample(MagSampleEvent(evNs, evNs + 100_000L, 25f, -13f, 30f, 3))
+        }
+
+        val recordingEmissions = emitted.filter { it.phase == CapturePhase.RECORDING }
+        assertTrue("Expected at least one RECORDING emission before finish", recordingEmissions.isNotEmpty())
+        assertTrue("Expected positive live sample count before finish", recordingEmissions.any { it.sampleCount > 0 })
+        assertTrue("Expected positive elapsed time before finish", recordingEmissions.any { it.elapsedInPhaseMs > 0L })
+
+        clock.nowNs = 100_000_000_000L + 14_250_000_000L
+        sched.fireLastDelayed()
+
+        val finalSnap = coord.snapshot()
+        assertEquals(CapturePhase.REVIEW, finalSnap.phase)
+        assertEquals(2400, finalSnap.sampleCount)
+        assertEquals(2400, finalSnap.frozenVisit?.sampleCount)
+        assertEquals(1, source.closeCounts[0].get())
+    }
+
+    @Test
+    fun firstEventAtZeroAndBackwardReceiptAreHandledSafely() {
+        val clock = FakeClock(0L)
+        val sched = ImmediateScheduler()
+        val source = FakeSource()
+        val analyzer = FakeAnalyzer()
+        val emitted = mutableListOf<CaptureSnapshot>()
+        val coord = CaptureCoordinator(
+            FakeCapabilities(), source, analyzer, clock, sched,
+            { it.run() }, { it.run() }, { it.run() }
+        )
+        coord.addListener { emitted.add(it) }
+
+        val customReq = CaptureRequest(
+            attemptId = "zero-origin", sessionId = "s1", roomId = "r1",
+            geometryRevision = 1, pointId = "B2", settleNs = 0L, recordNs = 12_000_000_000L
+        )
+        assertTrue(coord.start(customReq))
+        val sink = source.sinks[0]
+        // First event at receipt=0ms is valid and must emit immediately.
+        sink.onMagSample(MagSampleEvent(0L, 0L, 10f, 0f, 0f, 3))
+        sink.onMagSample(MagSampleEvent(200_000_000L, 200_000_000L, 10f, 0f, 0f, 3))
+        // Backward receipt time (150ms < 200ms) must be counted and not emit a spurious throttle jump.
+        sink.onMagSample(MagSampleEvent(205_000_000L, 150_000_000L, 10f, 0f, 0f, 3))
+        sink.onMagSample(MagSampleEvent(400_000_000L, 400_000_000L, 10f, 0f, 0f, 3))
+        sink.onMagSample(MagSampleEvent(600_000_000L, 600_000_000L, 10f, 0f, 0f, 3))
+
+        val rec = emitted.filter { it.phase == CapturePhase.RECORDING }
+        assertTrue(rec.size >= 3)
+        assertEquals(1, rec.first().sampleCount)
+        sched.fireLastDelayed()
+        assertEquals(CapturePhase.REVIEW, coord.snapshot().phase)
+        assertEquals(1, coord.snapshot().backwardReceiptCount)
+        assertEquals(1, coord.snapshot().frozenVisit?.backwardReceiptCount)
+    }
+
+    @Test
+    fun f02CancelBeforeQueuedRegistrationDuringAnalysisAndBlockSilentStartFromReview() {
+        val clock = FakeClock(100_000_000_000L)
+        val queuedPosts = mutableListOf<() -> Unit>()
+        val delayed = mutableListOf<Pair<Long, () -> Unit>>()
+        val cancelledDelayed = mutableSetOf<Int>()
+        val manualSched = object : CaptureScheduler {
+            override fun post(action: () -> Unit) { queuedPosts.add(action) }
+            override fun postDelayed(delayMs: Long, action: () -> Unit): CaptureScheduler.CancelToken {
+                val idx = delayed.size
+                delayed.add(delayMs to action)
+                return object : CaptureScheduler.CancelToken {
+                    override fun cancel() { cancelledDelayed.add(idx) }
+                }
+            }
+        }
+        val queuedAnalysis = mutableListOf<Runnable>()
+        val source = FakeSource()
+        val analyzer = FakeAnalyzer()
+        val coord = CaptureCoordinator(
+            FakeCapabilities(), source, analyzer, clock, manualSched,
+            { queuedAnalysis.add(it) }, { it.run() }, { it.run() }
+        )
+
+        // 1. Cancel during CHECKING BEFORE queued start worker runs: source must NEVER open.
+        assertTrue(coord.start(req("cancel-checking")))
+        val gen1 = coord.snapshot().generation
+        assertEquals(CapturePhase.CHECKING, coord.snapshot().phase)
+        assertTrue(coord.cancel(gen1, "cancelled_before_registration"))
+        assertEquals(CapturePhase.CANCELLED, coord.snapshot().phase)
+        queuedPosts.forEach { it() }
+        queuedPosts.clear()
+        assertEquals(0, source.sinks.size)
+
+        // 2. Cancel during ANALYSING: analyzer completion must NOT overwrite CANCELLED with REVIEW.
+        assertTrue(coord.start(req("cancel-analysing")))
+        val gen2 = coord.snapshot().generation
+        queuedPosts.forEach { it() }
+        queuedPosts.clear()
+        assertEquals(1, source.sinks.size)
+        val t0 = clock.nowNs + 2_000_000_000L
+        for (i in 0 until 6) source.sinks[0].onMagSample(sample(t0 + i * 5_000_000L))
+        delayed.last().second() // freezes and queues analysis
+        assertEquals(CapturePhase.VALIDATING, coord.snapshot().phase)
+        assertTrue(coord.cancel(gen2, "cancelled_during_analysis"))
+        assertEquals(CapturePhase.CANCELLED, coord.snapshot().phase)
+        queuedAnalysis.forEach { it.run() }
+        queuedAnalysis.clear()
+        assertEquals(CapturePhase.CANCELLED, coord.snapshot().phase)
+        assertEquals(1, source.closeCounts[0].get())
+
+        // 3. REVIEW must block silent new start until discarded.
+        assertTrue(coord.start(req("review-blocks-start")))
+        queuedPosts.forEach { it() }
+        queuedPosts.clear()
+        for (i in 0 until 6) source.sinks[1].onMagSample(sample(t0 + i * 5_000_000L))
+        delayed.last().second()
+        queuedAnalysis.forEach { it.run() }
+        queuedAnalysis.clear()
+        assertEquals(CapturePhase.REVIEW, coord.snapshot().phase)
+        assertFalse(coord.start(req("silent-overwrite")))
+        assertEquals("review-blocks-start", coord.snapshot().attemptId)
+    }
+
+    @Test
+    fun defensiveCopiesPreventCallerMutationOfRequestAndFrozenVisit() {
+        val condMap = mutableMapOf("screen" to "low")
+        val request = CaptureRequest(
+            attemptId = "immut-1", sessionId = "s1", roomId = "r1",
+            geometryRevision = 1, pointId = "B3", operatingConditions = condMap
+        )
+        condMap["screen"] = "mutated_by_caller"
+        assertEquals("low", request.operatingConditions["screen"])
+
+        val clock = FakeClock(200_000_000_000L)
+        val sched = ImmediateScheduler()
+        val source = FakeSource()
+        val analyzer = FakeAnalyzer()
+        val coord = CaptureCoordinator(
+            FakeCapabilities(), source, analyzer, clock, sched,
+            { it.run() }, { it.run() }, { it.run() }
+        )
+        assertTrue(coord.start(request))
+        val t0 = clock.nowNs + 2_000_000_000L
+        for (i in 0 until 6) source.sinks[0].onMagSample(sample(t0 + i * 5_000_000L))
+        sched.fireLastDelayed()
+
+        val fv = coord.snapshot().frozenVisit!!
+        val lat1 = fv.receiptLatenciesNs
+        lat1[0] = -999_999L
+        assertEquals(100_000L, fv.receiptLatenciesNs[0])
+
+        val bytes1 = fv.copySampleBytes()
+        bytes1[0] = 0x7F
+        assertEquals(0.toByte(), fv.copySampleBytes()[0])
+    }
+
+    @Test
+    fun foregroundLossClosesLeaseImmediatelyAndPreventsSavingDoubleTap() {
+        var fg = true
+        val clock = FakeClock(300_000_000_000L)
+        val sched = ImmediateScheduler()
+        val source = FakeSource()
+        val analyzer = FakeAnalyzer()
+        val pendingIo = mutableListOf<Runnable>()
+        val coord = CaptureCoordinator(
+            FakeCapabilities(), source, analyzer, clock, sched,
+            { it.run() }, { pendingIo.add(it) }, { it.run() },
+            isForeground = { fg }
+        )
+        // Not foreground -> start fails cleanly.
+        fg = false
+        assertFalse(coord.start(req("bg-start")))
+        assertEquals(CapturePhase.FAILED, coord.snapshot().phase)
+
+        // Foreground -> reach REVIEW, enter SAVING, verify double tap / discard / new start blocked.
+        fg = true
+        assertTrue(coord.start(req("f03-retry")))
+        val t0 = clock.nowNs + 2_000_000_000L
+        for (i in 0 until 6) source.sinks[0].onMagSample(sample(t0 + i * 5_000_000L))
+        sched.fireLastDelayed()
+        val gen = coord.snapshot().generation
+        assertEquals(CapturePhase.REVIEW, coord.snapshot().phase)
+
+        var calls = 0
+        val sink = object : VisitSaveSink {
+            override fun commit(frozen: FrozenVisit, analysis: AnalysisResult): SaveResult {
+                calls++
+                return if (calls == 1) SaveResult.Failed("disk_full", true)
+                else SaveResult.Committed("vt_f03", deduplicated = calls > 2)
+            }
+        }
+        assertTrue(coord.save(gen, sink))
+        assertEquals(CapturePhase.SAVING, coord.snapshot().phase)
+        assertFalse(coord.save(gen, sink)) // double tap blocked
+        assertFalse(coord.discard(gen))    // discard blocked while saving
+        assertFalse(coord.start(req("during-save")))
+        pendingIo.removeAt(0).run()
+        assertEquals(CapturePhase.REVIEW, coord.snapshot().phase)
+        assertEquals("disk_full", coord.snapshot().saveError)
+
+        // Retry #1 succeeds and frees frozenVisit buffers.
+        assertTrue(coord.save(gen, sink))
+        pendingIo.removeAt(0).run()
+        assertEquals(CapturePhase.IDLE, coord.snapshot().phase)
+        assertEquals("vt_f03", coord.snapshot().committedVisitId)
+        assertNotNull(coord.snapshot().committedEffectId)
+        assertNull(coord.snapshot().frozenVisit)
+    }
 }

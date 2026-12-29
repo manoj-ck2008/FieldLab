@@ -19,15 +19,16 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Single active capture owner implementing the section 07 state machine:
- * Idle -> Checking -> Settling -> Recording -> Freezing -> Validating -> Analysing -> Review -> Saving / Discarded.
+ * Single active capture owner implementing the section 07 / W01 state machine:
+ * Idle -> Checking -> Settling -> Recording -> Freezing -> Validating -> Analysing -> Review -> Saving -> Idle.
  *
- * Guarantees:
- * - Only one active capture generation at a time (second start rejected while busy).
- * - Cancel / pause invalidates generation token before closing leases.
- * - Late callbacks from attempt N can never mutate attempt N+1.
- * - Bounded queues with explicit overflow/loss counters (never overwrites silently).
- * - UI progress updates throttled to 5-10 Hz; final state posted immediately.
+ * Guarantees (W01):
+ * - Only one active capture generation at a time; Review blocks a silent new start until discarded or saved.
+ * - CHECKING is cancellable before the capture worker creates an attempt or opens a sensor lease.
+ * - Foreground and generation checks run before and after registration; stale or partial leases close exactly once.
+ * - Never holds stateLock while notifying listeners, running native work, or closing a lease.
+ * - Nullable lastUiEmitMs avoids Long.MIN_VALUE subtraction overflow; first event at t=0 is valid; backward receipts are diagnosed.
+ * - Retained sample buffers are cleared on discard, retake, cancellation, and completed save.
  */
 class CaptureCoordinator(
     private val capabilities: CapabilitiesReader,
@@ -41,10 +42,12 @@ class CaptureCoordinator(
     private val visitSaveSink: VisitSaveSink? = null,
     private val maxMagSamples: Int = FrozenVisit.MAX_RECORDS,
     private val maxImuSamples: Int = 8192,
-    private val uiThrottleMs: Long = 150L
+    private val uiThrottleMs: Long = 150L,
+    private val isForeground: () -> Boolean = { true }
 ) {
     private val stateLock = Any()
     private val nextGen = AtomicLong(0L)
+    private val nextEffectId = AtomicLong(0L)
     private val listeners = CopyOnWriteArrayList<(CaptureSnapshot) -> Unit>()
 
     @Volatile
@@ -55,6 +58,8 @@ class CaptureCoordinator(
     )
 
     private var activeAttempt: ActiveAttempt? = null
+    private val cancelledGenerations = HashSet<Long>()
+    private var lastClosedCount = -1
 
     private class ActiveAttempt(
         val generation: Long,
@@ -74,13 +79,23 @@ class CaptureCoordinator(
         var droppedMag = 0
         var lateMag = 0
         var overflowed = false
+        var backwardReceiptCount = 0
+        var firstEventRelNs: Long? = null
+        var lastEventRelNs: Long? = null
         val receiptLatencies = ArrayList<Long>(minOf(maxMag, 2048))
         val imuList = ArrayList<ImuSampleEvent>(minOf(maxImu, 2048))
         var imuOverflowed = false
         var droppedImu = 0
-        var lastUiEmitMs = Long.MIN_VALUE
+        var lastUiEmitMs: Long? = null
         var registrationFailedReason: String? = null
+        val optionalRegistrationFailures = LinkedHashMap<String, String>()
         var closeCount = 0
+
+        fun clearMutableBuffers() {
+            magBytes.clear()
+            receiptLatencies.clear()
+            imuList.clear()
+        }
     }
 
     fun snapshot(): CaptureSnapshot = currentSnapshot
@@ -95,24 +110,43 @@ class CaptureCoordinator(
     }
 
     fun start(request: CaptureRequest): Boolean {
+        if (!isForeground()) {
+            val failSnap = synchronized(stateLock) {
+                if (blocksNewStart(currentSnapshot.phase)) return false
+                val gen = nextGen.incrementAndGet()
+                val snap = CaptureSnapshot(
+                    phase = CapturePhase.FAILED,
+                    generation = gen,
+                    attemptId = request.attemptId,
+                    failure = FailureCategory.CANCELLED,
+                    message = "Capture requires the app in the foreground."
+                )
+                currentSnapshot = snap
+                snap
+            }
+            dispatchSnapshot(failSnap)
+            return false
+        }
+
         val attemptGen: Long
+        val checkingSnap: CaptureSnapshot
         synchronized(stateLock) {
-            if (isBusyPhase(currentSnapshot.phase)) {
+            if (blocksNewStart(currentSnapshot.phase)) {
                 return false
             }
             attemptGen = nextGen.incrementAndGet()
-            emitLocked(
-                CaptureSnapshot(
-                    phase = CapturePhase.CHECKING,
-                    generation = attemptGen,
-                    attemptId = request.attemptId,
-                    message = "Checking sensor availability..."
-                )
+            checkingSnap = CaptureSnapshot(
+                phase = CapturePhase.CHECKING,
+                generation = attemptGen,
+                attemptId = request.attemptId,
+                message = "Checking sensor availability..."
             )
+            currentSnapshot = checkingSnap
         }
+        dispatchSnapshot(checkingSnap)
 
         if (!capabilities.isMagneticAvailable()) {
-            finishIfCurrent(attemptGen) {
+            transitionIfCurrent(attemptGen, CapturePhase.CHECKING) {
                 CaptureSnapshot(
                     phase = CapturePhase.FAILED,
                     generation = attemptGen,
@@ -125,7 +159,7 @@ class CaptureCoordinator(
         }
 
         if (!analyzer.isAvailable()) {
-            finishIfCurrent(attemptGen) {
+            transitionIfCurrent(attemptGen, CapturePhase.CHECKING) {
                 CaptureSnapshot(
                     phase = CapturePhase.FAILED,
                     generation = attemptGen,
@@ -143,20 +177,41 @@ class CaptureCoordinator(
             val endNs = t0Ns + request.recordNs
             val attempt = ActiveAttempt(attemptGen, request, t0Ns, endNs, maxMagSamples, maxImuSamples)
 
-            synchronized(stateLock) {
-                if (currentSnapshot.generation != attemptGen || currentSnapshot.phase != CapturePhase.CHECKING) {
-                    return@post
-                }
-                activeAttempt = attempt
-                emitLocked(
-                    CaptureSnapshot(
+            val settlingSnap: CaptureSnapshot? = synchronized(stateLock) {
+                if (!isForeground() ||
+                    attemptGen in cancelledGenerations ||
+                    currentSnapshot.generation != attemptGen ||
+                    currentSnapshot.phase != CapturePhase.CHECKING
+                ) {
+                    if (!isForeground() && currentSnapshot.generation == attemptGen && currentSnapshot.phase == CapturePhase.CHECKING) {
+                        cancelledGenerations.add(attemptGen)
+                        val cancelled = CaptureSnapshot(
+                            phase = CapturePhase.CANCELLED,
+                            generation = attemptGen,
+                            attemptId = request.attemptId,
+                            failure = FailureCategory.CANCELLED,
+                            message = "Capture cancelled because screen is not in foreground."
+                        )
+                        currentSnapshot = cancelled
+                        cancelled
+                    } else {
+                        null
+                    }
+                } else {
+                    activeAttempt = attempt
+                    val snap = CaptureSnapshot(
                         phase = CapturePhase.SETTLING,
                         generation = attemptGen,
                         attemptId = request.attemptId,
                         message = "Settle for ${request.settleNs / 1_000_000_000L} s, then keep still for ${request.recordNs / 1_000_000_000L} s..."
                     )
-                )
+                    currentSnapshot = snap
+                    snap
+                }
             }
+            if (settlingSnap == null) return@post
+            dispatchSnapshot(settlingSnap)
+            if (settlingSnap.phase != CapturePhase.SETTLING) return@post
 
             val sink = object : SampleSink {
                 override fun onMagSample(sample: MagSampleEvent) {
@@ -172,29 +227,53 @@ class CaptureCoordinator(
                 }
 
                 override fun onRegistrationFailed(streamType: String, reason: String) {
-                    if (streamType.startsWith("magnetic")) {
-                        synchronized(attempt) {
+                    synchronized(attempt) {
+                        if (streamType.startsWith("magnetic")) {
                             attempt.registrationFailedReason = reason
+                        } else {
+                            attempt.optionalRegistrationFailures[streamType] = reason
                         }
                     }
                 }
             }
 
             val lease = source.start(request, sink)
+
+            // Recheck generation and foreground AFTER registration; close immediately if invalidated.
+            val staleAfterStart = synchronized(stateLock) {
+                !isForeground() ||
+                    attemptGen in cancelledGenerations ||
+                    activeAttempt?.generation != attemptGen
+            }
+            var leaseToClose: CloseableLease? = null
+            var failReason: String? = null
             synchronized(attempt) {
-                if (attempt.invalidated.get() || attempt.frozen.get()) {
-                    closeLeaseOnce(attempt, lease)
-                    return@post
+                if (staleAfterStart || attempt.invalidated.get() || attempt.frozen.get()) {
+                    attempt.invalidated.set(true)
+                    attempt.lease = null
+                    leaseToClose = lease
+                    attempt.clearMutableBuffers()
+                } else if (attempt.registrationFailedReason != null) {
+                    failReason = attempt.registrationFailedReason
+                    attempt.invalidated.set(true)
+                    attempt.lease = null
+                    leaseToClose = lease
+                    attempt.clearMutableBuffers()
+                } else {
+                    attempt.lease = lease
+                    val delayMs = (request.finishDelayNs / 1_000_000L).coerceAtLeast(1L)
+                    attempt.finishToken = captureScheduler.postDelayed(delayMs) {
+                        freezeAndAnalyse(attempt)
+                    }
                 }
-                if (attempt.registrationFailedReason != null) {
-                    closeLeaseOnce(attempt, lease)
-                    failAttempt(attempt, FailureCategory.REGISTRATION_FAILED, "Sensor registration failed: ${attempt.registrationFailedReason}.")
-                    return@post
-                }
-                attempt.lease = lease
-                val delayMs = (request.finishDelayNs / 1_000_000L).coerceAtLeast(1L)
-                attempt.finishToken = captureScheduler.postDelayed(delayMs) {
-                    freezeAndAnalyse(attempt)
+            }
+
+            if (leaseToClose != null) {
+                closeLeaseOutsideLock(attempt, leaseToClose)
+                if (failReason != null) {
+                    failAttempt(attempt, FailureCategory.REGISTRATION_FAILED, "Sensor registration failed: $failReason.")
+                } else if (!isForeground()) {
+                    cancel(attemptGen, "Capture cancelled when foreground was lost.")
                 }
             }
         }
@@ -202,40 +281,55 @@ class CaptureCoordinator(
     }
 
     fun cancel(generation: Long, reason: String = "Visit cancelled."): Boolean {
-        val toClose: ActiveAttempt
+        val toClose: ActiveAttempt?
+        val cancelSnap: CaptureSnapshot
         synchronized(stateLock) {
-            val active = activeAttempt
-            if (active == null || active.generation != generation || active.invalidated.get()) {
-                return false
-            }
-            active.invalidated.set(true)
-            activeAttempt = null
+            if (currentSnapshot.generation != generation) return false
+            if (!isCancellablePhase(currentSnapshot.phase)) return false
+            if (!cancelledGenerations.add(generation)) return false
+
+            val active = activeAttempt?.takeIf { it.generation == generation }
+            active?.invalidated?.set(true)
+            if (active != null) activeAttempt = null
             toClose = active
-            emitLocked(
-                CaptureSnapshot(
-                    phase = CapturePhase.CANCELLED,
-                    generation = generation,
-                    attemptId = active.request.attemptId,
-                    sampleCount = active.magCount,
-                    imuCount = active.imuList.size,
-                    droppedCount = active.droppedMag,
-                    failure = FailureCategory.CANCELLED,
-                    message = reason
-                )
+
+            cancelSnap = CaptureSnapshot(
+                phase = CapturePhase.CANCELLED,
+                generation = generation,
+                attemptId = currentSnapshot.attemptId,
+                sampleCount = currentSnapshot.sampleCount,
+                imuCount = currentSnapshot.imuCount,
+                droppedCount = currentSnapshot.droppedCount,
+                backwardReceiptCount = currentSnapshot.backwardReceiptCount,
+                failure = FailureCategory.CANCELLED,
+                message = reason
             )
+            currentSnapshot = cancelSnap
         }
-        captureScheduler.post {
-            synchronized(toClose) {
-                toClose.finishToken?.cancel()
-                toClose.finishToken = null
-                closeLeaseOnce(toClose, toClose.lease)
+        dispatchSnapshot(cancelSnap)
+
+        if (toClose != null) {
+            captureScheduler.post {
+                val lease: CloseableLease?
+                val token: CaptureScheduler.CancelToken?
+                synchronized(toClose) {
+                    token = toClose.finishToken
+                    toClose.finishToken = null
+                    lease = toClose.lease
+                    toClose.lease = null
+                    toClose.clearMutableBuffers()
+                }
+                token?.cancel()
+                closeLeaseOutsideLock(toClose, lease)
             }
         }
         return true
     }
 
     fun cancelActive(reason: String = "Visit cancelled."): Boolean {
-        val gen = synchronized(stateLock) { activeAttempt?.generation ?: return false }
+        val gen = synchronized(stateLock) {
+            if (isCancellablePhase(currentSnapshot.phase)) currentSnapshot.generation else return false
+        }
         return cancel(gen, reason)
     }
 
@@ -253,7 +347,7 @@ class CaptureCoordinator(
     }
 
     fun discard(generation: Long): Boolean {
-        synchronized(stateLock) {
+        val idleSnap = synchronized(stateLock) {
             if (currentSnapshot.generation != generation) return false
             if (currentSnapshot.phase != CapturePhase.REVIEW &&
                 currentSnapshot.phase != CapturePhase.FAILED &&
@@ -261,14 +355,15 @@ class CaptureCoordinator(
             ) {
                 return false
             }
-            emitLocked(
-                CaptureSnapshot(
-                    phase = CapturePhase.IDLE,
-                    generation = generation,
-                    message = "Visit discarded. Ready."
-                )
+            val snap = CaptureSnapshot(
+                phase = CapturePhase.IDLE,
+                generation = generation,
+                message = "Visit discarded. Ready."
             )
+            currentSnapshot = snap
+            snap
         }
+        dispatchSnapshot(idleSnap)
         return true
     }
 
@@ -276,56 +371,71 @@ class CaptureCoordinator(
         val sink = sinkOverride ?: visitSaveSink ?: return false
         val frozen: FrozenVisit
         val analysis: AnalysisResult
+        val savingSnap: CaptureSnapshot
         synchronized(stateLock) {
             if (currentSnapshot.generation != generation || currentSnapshot.phase != CapturePhase.REVIEW) {
                 return false
             }
             frozen = currentSnapshot.frozenVisit ?: return false
             analysis = currentSnapshot.analysisResult ?: return false
-            emitLocked(
-                currentSnapshot.copy(
-                    phase = CapturePhase.SAVING,
-                    saveError = null,
-                    message = "Saving visit..."
-                )
+            savingSnap = currentSnapshot.copy(
+                phase = CapturePhase.SAVING,
+                saveError = null,
+                message = "Saving visit..."
             )
+            currentSnapshot = savingSnap
         }
+        dispatchSnapshot(savingSnap)
+
         ioExecutor(Runnable {
             val result = try {
                 sink.commit(frozen, analysis)
             } catch (t: Throwable) {
                 SaveResult.Failed(t.message ?: "storage_error", retryable = true)
             }
-            synchronized(stateLock) {
-                if (currentSnapshot.generation != generation) return@Runnable
-                when (result) {
-                    is SaveResult.Committed -> emitLocked(
-                        currentSnapshot.copy(
+            val nextSnap: CaptureSnapshot? = synchronized(stateLock) {
+                if (currentSnapshot.generation != generation || currentSnapshot.phase != CapturePhase.SAVING) {
+                    null
+                } else {
+                    val snap = when (result) {
+                        is SaveResult.Committed -> CaptureSnapshot(
                             phase = CapturePhase.IDLE,
+                            generation = generation,
+                            attemptId = frozen.request.attemptId,
+                            sampleCount = frozen.sampleCount,
+                            imuCount = frozen.imuSamples.size,
+                            droppedCount = frozen.droppedMagCount,
+                            backwardReceiptCount = frozen.backwardReceiptCount,
                             committedVisitId = result.visitId,
+                            committedPassRevision = result.passRevision,
+                            committedEffectId = nextEffectId.incrementAndGet(),
                             saveError = null,
                             message = if (result.deduplicated) "Already saved." else "Visit saved."
                         )
-                    )
-                    is SaveResult.Failed -> emitLocked(
-                        currentSnapshot.copy(
+                        is SaveResult.Failed -> currentSnapshot.copy(
                             phase = CapturePhase.REVIEW,
                             failure = FailureCategory.SAVE_FAILED,
                             saveError = result.reason,
                             message = "Save failed: ${result.reason}. Review data retained for retry."
                         )
-                    )
+                    }
+                    currentSnapshot = snap
+                    snap
                 }
             }
+            if (nextSnap != null) dispatchSnapshot(nextSnap)
         })
         return true
     }
 
     /** Diagnostics helper for verifying leases close exactly once. */
-    fun lastLeaseCloseCountForTest(): Int = synchronized(stateLock) { activeAttempt?.closeCount ?: -1 }
+    fun lastLeaseCloseCountForTest(): Int = synchronized(stateLock) {
+        activeAttempt?.closeCount ?: lastClosedCount
+    }
 
     private fun handleMagSample(attempt: ActiveAttempt, sample: MagSampleEvent) {
         if (attempt.invalidated.get()) return
+        var emitProgress: CaptureSnapshot? = null
         synchronized(attempt) {
             if (attempt.invalidated.get()) return
             if (attempt.frozen.get()) {
@@ -349,35 +459,45 @@ class CaptureCoordinator(
             attempt.magBytes.putFloat(sample.z)
             attempt.magBytes.putInt(sample.accuracy)
             attempt.magCount++
+            if (attempt.firstEventRelNs == null) attempt.firstEventRelNs = relNs
+            attempt.lastEventRelNs = relNs
             attempt.receiptLatencies.add(sample.receiptTimeNs - sample.eventTimeNs)
 
             val nowMs = sample.receiptTimeNs / 1_000_000L
-            if (nowMs - attempt.lastUiEmitMs >= uiThrottleMs) {
+            val previous = attempt.lastUiEmitMs
+            if (previous != null && nowMs < previous) {
+                // Backward receipt clock: record diagnostic and do not throttle-emit.
+                attempt.backwardReceiptCount++
+            } else if (previous == null || (nowMs - previous >= uiThrottleMs)) {
                 attempt.lastUiEmitMs = nowMs
                 val elapsedMs = (relNs / 1_000_000L).coerceAtLeast(0L)
-                val count = attempt.magCount
-                val imuCount = attempt.imuList.size
-                val dropped = attempt.droppedMag
-                synchronized(stateLock) {
-                    if (currentSnapshot.generation == attempt.generation &&
-                        (currentSnapshot.phase == CapturePhase.SETTLING || currentSnapshot.phase == CapturePhase.RECORDING)
-                    ) {
-                        emitLocked(
-                            CaptureSnapshot(
-                                phase = CapturePhase.RECORDING,
-                                generation = attempt.generation,
-                                attemptId = attempt.request.attemptId,
-                                elapsedInPhaseMs = elapsedMs,
-                                sampleCount = count,
-                                imuCount = imuCount,
-                                droppedCount = dropped,
-                                message = "Recording... $count samples"
-                            )
-                        )
-                    }
-                }
+                emitProgress = CaptureSnapshot(
+                    phase = CapturePhase.RECORDING,
+                    generation = attempt.generation,
+                    attemptId = attempt.request.attemptId,
+                    elapsedInPhaseMs = elapsedMs,
+                    sampleCount = attempt.magCount,
+                    imuCount = attempt.imuList.size,
+                    droppedCount = attempt.droppedMag,
+                    backwardReceiptCount = attempt.backwardReceiptCount,
+                    message = "Recording... ${attempt.magCount} samples"
+                )
             }
         }
+
+        val progress = emitProgress ?: return
+        val accepted: CaptureSnapshot? = synchronized(stateLock) {
+            if (currentSnapshot.generation == attempt.generation &&
+                attempt.generation !in cancelledGenerations &&
+                (currentSnapshot.phase == CapturePhase.SETTLING || currentSnapshot.phase == CapturePhase.RECORDING)
+            ) {
+                currentSnapshot = progress
+                progress
+            } else {
+                null
+            }
+        }
+        if (accepted != null) dispatchSnapshot(accepted)
     }
 
     private fun handleImuSample(attempt: ActiveAttempt, sample: ImuSampleEvent) {
@@ -399,11 +519,14 @@ class CaptureCoordinator(
         val frozenVisit: FrozenVisit
         val overflowed: Boolean
         val sampleCount: Int
+        val leaseToClose: CloseableLease?
+        val tokenToCancel: CaptureScheduler.CancelToken?
         synchronized(attempt) {
             if (attempt.invalidated.get() || !attempt.frozen.compareAndSet(false, true)) return
-            attempt.finishToken?.cancel()
+            tokenToCancel = attempt.finishToken
             attempt.finishToken = null
-            closeLeaseOnce(attempt, attempt.lease)
+            leaseToClose = attempt.lease
+            attempt.lease = null
             overflowed = attempt.overflowed
             sampleCount = attempt.magCount
             val payloadLen = sampleCount * FrozenVisit.RECORD_BYTES
@@ -434,133 +557,167 @@ class CaptureCoordinator(
                 imuSamples = attempt.imuList.toList(),
                 imuOverflowed = attempt.imuOverflowed,
                 droppedImuCount = attempt.droppedImu,
-                sampleBytes = bytes
+                sampleBytes = bytes,
+                backwardReceiptCount = attempt.backwardReceiptCount,
+                firstEventRelNs = attempt.firstEventRelNs,
+                lastEventRelNs = attempt.lastEventRelNs,
+                imuRegistrationFailures = attempt.optionalRegistrationFailures
             )
+            attempt.clearMutableBuffers()
         }
+        tokenToCancel?.cancel()
+        closeLeaseOutsideLock(attempt, leaseToClose)
 
-        synchronized(stateLock) {
-            if (activeAttempt?.generation != attempt.generation || attempt.invalidated.get()) return
+        val freezingSnap: CaptureSnapshot = synchronized(stateLock) {
+            if (activeAttempt?.generation != attempt.generation ||
+                attempt.invalidated.get() ||
+                attempt.generation in cancelledGenerations
+            ) {
+                return
+            }
             activeAttempt = null
-            emitLocked(
-                CaptureSnapshot(
-                    phase = CapturePhase.FREEZING,
+            val snap = CaptureSnapshot(
+                phase = CapturePhase.FREEZING,
+                generation = attempt.generation,
+                attemptId = attempt.request.attemptId,
+                sampleCount = sampleCount,
+                imuCount = frozenVisit.imuSamples.size,
+                droppedCount = frozenVisit.droppedMagCount,
+                backwardReceiptCount = frozenVisit.backwardReceiptCount,
+                message = "Freezing capture..."
+            )
+            currentSnapshot = snap
+            snap
+        }
+        dispatchSnapshot(freezingSnap)
+
+        if (overflowed || sampleCount < 5) {
+            val failCat = if (overflowed) FailureCategory.BUFFER_OVERFLOW else FailureCategory.TOO_FEW_SAMPLES
+            val msg = if (overflowed) {
+                "Capture failed. Buffer full (${frozenVisit.droppedMagCount} dropped). Retry with phone still."
+            } else {
+                "Capture failed. Too few samples ($sampleCount). Keep phone steady and retry."
+            }
+            val failedSnap = synchronized(stateLock) {
+                if (currentSnapshot.generation != attempt.generation || attempt.generation in cancelledGenerations) return
+                val snap = CaptureSnapshot(
+                    phase = CapturePhase.FAILED,
                     generation = attempt.generation,
                     attemptId = attempt.request.attemptId,
                     sampleCount = sampleCount,
                     imuCount = frozenVisit.imuSamples.size,
                     droppedCount = frozenVisit.droppedMagCount,
-                    message = "Freezing capture..."
+                    backwardReceiptCount = frozenVisit.backwardReceiptCount,
+                    failure = failCat,
+                    frozenVisit = frozenVisit,
+                    message = msg
                 )
-            )
-        }
-
-        if (overflowed || sampleCount < 5) {
-            val failCat = if (overflowed) FailureCategory.BUFFER_OVERFLOW else FailureCategory.TOO_FEW_SAMPLES
-            val msg = if (overflowed) "Capture failed. Buffer full (${frozenVisit.droppedMagCount} dropped)."
-            else "Capture failed. Too few samples ($sampleCount)."
-            synchronized(stateLock) {
-                if (currentSnapshot.generation != attempt.generation) return
-                emitLocked(
-                    CaptureSnapshot(
-                        phase = CapturePhase.FAILED,
-                        generation = attempt.generation,
-                        attemptId = attempt.request.attemptId,
-                        sampleCount = sampleCount,
-                        droppedCount = frozenVisit.droppedMagCount,
-                        failure = failCat,
-                        frozenVisit = frozenVisit,
-                        message = msg
-                    )
-                )
+                currentSnapshot = snap
+                snap
             }
+            dispatchSnapshot(failedSnap)
             return
         }
 
-        synchronized(stateLock) {
-            if (currentSnapshot.generation != attempt.generation) return
-            emitLocked(
-                currentSnapshot.copy(
-                    phase = CapturePhase.VALIDATING,
-                    frozenVisit = frozenVisit,
-                    message = "Validating capture..."
-                )
+        val validatingSnap = synchronized(stateLock) {
+            if (currentSnapshot.generation != attempt.generation || attempt.generation in cancelledGenerations) return
+            val snap = currentSnapshot.copy(
+                phase = CapturePhase.VALIDATING,
+                frozenVisit = frozenVisit,
+                message = "Validating capture..."
             )
+            currentSnapshot = snap
+            snap
         }
+        dispatchSnapshot(validatingSnap)
 
         analysisExecutor(Runnable {
-            synchronized(stateLock) {
-                if (currentSnapshot.generation != attempt.generation) return@Runnable
-                emitLocked(
-                    currentSnapshot.copy(
-                        phase = CapturePhase.ANALYSING,
-                        message = "Analysing samples..."
-                    )
+            val analysingSnap = synchronized(stateLock) {
+                if (currentSnapshot.generation != attempt.generation || attempt.generation in cancelledGenerations) return@Runnable
+                val snap = currentSnapshot.copy(
+                    phase = CapturePhase.ANALYSING,
+                    message = "Analysing samples..."
                 )
+                currentSnapshot = snap
+                snap
             }
+            dispatchSnapshot(analysingSnap)
+
             val result = try {
                 analyzer.run(frozenVisit)
-            } catch (t: Throwable) {
+            } catch (_: Throwable) {
                 null
             }
-            synchronized(stateLock) {
-                if (currentSnapshot.generation != attempt.generation) return@Runnable
-                if (result == null) {
-                    emitLocked(
-                        currentSnapshot.copy(
-                            phase = CapturePhase.FAILED,
-                            failure = FailureCategory.INTERNAL_ERROR,
-                            message = "Analysis failed unexpectedly. Export for diagnosis."
-                        )
+
+            val doneSnap = synchronized(stateLock) {
+                if (currentSnapshot.generation != attempt.generation || attempt.generation in cancelledGenerations) return@Runnable
+                val snap = if (result == null) {
+                    currentSnapshot.copy(
+                        phase = CapturePhase.FAILED,
+                        failure = FailureCategory.INTERNAL_ERROR,
+                        message = "Analysis failed unexpectedly. Export for diagnosis."
                     )
                 } else {
                     val phase = if (result.failure == FailureCategory.NONE) CapturePhase.REVIEW else CapturePhase.FAILED
-                    emitLocked(
-                        currentSnapshot.copy(
-                            phase = phase,
-                            failure = result.failure,
-                            analysisResult = result,
-                            message = result.diagnosticMessage
-                        )
+                    currentSnapshot.copy(
+                        phase = phase,
+                        failure = result.failure,
+                        analysisResult = result,
+                        message = result.diagnosticMessage
                     )
                 }
+                currentSnapshot = snap
+                snap
             }
+            dispatchSnapshot(doneSnap)
         })
     }
 
     private fun failAttempt(attempt: ActiveAttempt, category: FailureCategory, message: String) {
-        synchronized(stateLock) {
-            if (activeAttempt?.generation != attempt.generation || attempt.invalidated.get()) return
+        val failedSnap = synchronized(stateLock) {
+            if (activeAttempt?.generation != attempt.generation ||
+                attempt.generation in cancelledGenerations
+            ) {
+                return
+            }
             activeAttempt = null
-            emitLocked(
-                CaptureSnapshot(
-                    phase = CapturePhase.FAILED,
-                    generation = attempt.generation,
-                    attemptId = attempt.request.attemptId,
-                    failure = category,
-                    message = message
-                )
+            val snap = CaptureSnapshot(
+                phase = CapturePhase.FAILED,
+                generation = attempt.generation,
+                attemptId = attempt.request.attemptId,
+                failure = category,
+                message = message
             )
+            currentSnapshot = snap
+            snap
         }
+        dispatchSnapshot(failedSnap)
     }
 
-    private fun closeLeaseOnce(attempt: ActiveAttempt, lease: CloseableLease?) {
+    private fun closeLeaseOutsideLock(attempt: ActiveAttempt, lease: CloseableLease?) {
         if (lease != null && !lease.isClosed) {
-            attempt.closeCount++
             lease.close()
-        }
-        attempt.lease = null
-    }
-
-    private fun finishIfCurrent(generation: Long, build: () -> CaptureSnapshot) {
-        synchronized(stateLock) {
-            if (currentSnapshot.generation == generation) {
-                emitLocked(build())
+            synchronized(attempt) {
+                attempt.closeCount++
+                synchronized(stateLock) { lastClosedCount = attempt.closeCount }
             }
         }
     }
 
-    private fun emitLocked(snapshot: CaptureSnapshot) {
-        currentSnapshot = snapshot
+    private fun transitionIfCurrent(generation: Long, expectedPhase: CapturePhase, build: () -> CaptureSnapshot) {
+        val next = synchronized(stateLock) {
+            if (currentSnapshot.generation == generation && currentSnapshot.phase == expectedPhase) {
+                val snap = build()
+                currentSnapshot = snap
+                snap
+            } else {
+                null
+            }
+        }
+        if (next != null) dispatchSnapshot(next)
+    }
+
+    private fun dispatchSnapshot(snapshot: CaptureSnapshot) {
         uiDispatcher(Runnable {
             for (listener in listeners) {
                 listener(snapshot)
@@ -568,16 +725,30 @@ class CaptureCoordinator(
         })
     }
 
-    private fun isBusyPhase(phase: CapturePhase): Boolean = when (phase) {
+    private fun blocksNewStart(phase: CapturePhase): Boolean = when (phase) {
         CapturePhase.CHECKING,
         CapturePhase.SETTLING,
         CapturePhase.RECORDING,
         CapturePhase.FREEZING,
         CapturePhase.VALIDATING,
         CapturePhase.ANALYSING,
+        CapturePhase.REVIEW,
         CapturePhase.SAVING -> true
         CapturePhase.IDLE,
+        CapturePhase.CANCELLED,
+        CapturePhase.FAILED -> false
+    }
+
+    private fun isCancellablePhase(phase: CapturePhase): Boolean = when (phase) {
+        CapturePhase.CHECKING,
+        CapturePhase.SETTLING,
+        CapturePhase.RECORDING,
+        CapturePhase.FREEZING,
+        CapturePhase.VALIDATING,
+        CapturePhase.ANALYSING -> true
+        CapturePhase.IDLE,
         CapturePhase.REVIEW,
+        CapturePhase.SAVING,
         CapturePhase.CANCELLED,
         CapturePhase.FAILED -> false
     }

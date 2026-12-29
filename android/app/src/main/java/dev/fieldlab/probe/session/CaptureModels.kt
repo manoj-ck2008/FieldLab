@@ -116,7 +116,7 @@ data class AnalysisResult(
 
 /**
  * Immutable frozen copy of a completed capture attempt.
- * Backing sample bytes are defensively copied so callers cannot mutate them.
+ * All mutable backing arrays and lists are defensively copied on construction and on access.
  */
 class FrozenVisit(
     val request: CaptureRequest,
@@ -129,14 +129,31 @@ class FrozenVisit(
     val droppedMagCount: Int,
     val lateMagCount: Int,
     val overflowed: Boolean,
-    val receiptLatenciesNs: LongArray,
-    val imuSamples: List<ImuSampleEvent>,
+    receiptLatenciesNs: LongArray,
+    imuSamples: List<ImuSampleEvent>,
     val imuOverflowed: Boolean,
     val droppedImuCount: Int,
     sampleBytes: ByteArray,
-    val algorithmRevision: String = "fieldlab-core-2"
+    val algorithmRevision: String = "fieldlab-core-2",
+    val backwardReceiptCount: Int = 0,
+    val firstEventRelNs: Long? = null,
+    val lastEventRelNs: Long? = null,
+    val imuRegistrationFailures: Map<String, String> = emptyMap()
 ) {
     private val bytes: ByteArray = sampleBytes.copyOf()
+    private val latencies: LongArray = receiptLatenciesNs.copyOf()
+
+    /** Immutable snapshot of IMU samples captured within the recording window. */
+    val imuSamples: List<ImuSampleEvent> = java.util.Collections.unmodifiableList(ArrayList(imuSamples))
+
+    /** Immutable snapshot of optional stream registration failures. */
+    val optionalStreamFailures: Map<String, String> =
+        java.util.Collections.unmodifiableMap(LinkedHashMap(imuRegistrationFailures))
+
+    /** Always returns a fresh defensive copy so callers cannot mutate the frozen record. */
+    val receiptLatenciesNs: LongArray get() = latencies.copyOf()
+
+    fun copyReceiptLatenciesNs(): LongArray = latencies.copyOf()
 
     fun copySampleBytes(): ByteArray = bytes.copyOf()
 
@@ -156,7 +173,11 @@ class FrozenVisit(
 }
 
 sealed interface SaveResult {
-    data class Committed(val visitId: String, val deduplicated: Boolean = false) : SaveResult
+    data class Committed(
+        val visitId: String,
+        val deduplicated: Boolean = false,
+        val passRevision: Int? = null
+    ) : SaveResult
     data class Failed(val reason: String, val retryable: Boolean = true) : SaveResult
 }
 
@@ -168,11 +189,14 @@ data class CaptureSnapshot(
     val sampleCount: Int = 0,
     val imuCount: Int = 0,
     val droppedCount: Int = 0,
+    val backwardReceiptCount: Int = 0,
     val message: String = "",
     val failure: FailureCategory = FailureCategory.NONE,
     val frozenVisit: FrozenVisit? = null,
     val analysisResult: AnalysisResult? = null,
     val committedVisitId: String? = null,
+    val committedPassRevision: Int? = null,
+    val committedEffectId: Long? = null,
     val saveError: String? = null
 )
 

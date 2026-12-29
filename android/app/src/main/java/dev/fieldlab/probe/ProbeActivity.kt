@@ -58,6 +58,8 @@ class ProbeActivity : Activity() {
     private var callback: ConnectivityManager.NetworkCallback? = null
     private var writing = false
     private var activeGen = 0L
+    @Volatile
+    private var inForeground = false
 
     override fun onCreate(saved: Bundle?) {
         super.onCreate(saved)
@@ -76,7 +78,8 @@ class ProbeActivity : Activity() {
             captureScheduler = HandlerScheduler(worker),
             analysisExecutor = { analysisExec.execute(it) },
             ioExecutor = { ioExec.execute(it) },
-            uiDispatcher = { ui.post(it) }
+            uiDispatcher = { ui.post(it) },
+            isForeground = { inForeground }
         )
 
         val col = LinearLayout(this).apply {
@@ -146,6 +149,10 @@ class ProbeActivity : Activity() {
 
     private fun startVisit() {
         if (writing) return
+        val cur = coordinator.snapshot()
+        if (cur.phase == CapturePhase.REVIEW) {
+            coordinator.discard(cur.generation)
+        }
         val req = CaptureRequest(
             attemptId = UUID.randomUUID().toString(),
             sessionId = "probe-session",
@@ -155,6 +162,11 @@ class ProbeActivity : Activity() {
             includeImu = false
         )
         coordinator.start(req)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        inForeground = true
     }
 
     override fun onStart() {
@@ -199,6 +211,7 @@ class ProbeActivity : Activity() {
     }
 
     override fun onPause() {
+        inForeground = false
         coordinator.cancelActive("Visit cancelled when the screen lost focus.")
         super.onPause()
     }
