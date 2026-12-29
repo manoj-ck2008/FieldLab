@@ -460,12 +460,114 @@ class ExchangeService(
         )
     }
 
+    private class DeIdentifySanitizer {
+        private val groupMaps = mutableMapOf<String, LinkedHashMap<String, String>>()
+
+        private fun groupId(prefix: String, raw: String?): String {
+            val clean = raw?.trim().orEmpty()
+            if (clean.isEmpty() || clean.equals("unknown", ignoreCase = true)) return "unknown"
+            val map = groupMaps.getOrPut(prefix) { LinkedHashMap() }
+            return map.getOrPut(clean) { "${prefix}_grp_${map.size + 1}" }
+        }
+
+        fun orientation(raw: String?): String {
+            val clean = raw?.trim().orEmpty()
+            if (clean.isEmpty()) return "unknown"
+            return if (clean.lowercase() in ALLOWED_ORIENTATIONS) clean.lowercase() else groupId("pose", clean)
+        }
+
+        fun marker(raw: String?): String = groupId("marker", raw)
+
+        fun surface(raw: String?): String = groupId("surface", raw)
+
+        fun mounting(raw: String?): String {
+            val clean = raw?.trim().orEmpty()
+            if (clean.isEmpty()) return "unknown"
+            return if (clean.lowercase() in ALLOWED_MOUNTINGS) clean.lowercase() else groupId("mount", clean)
+        }
+
+        fun heightConvention(raw: String?): String {
+            val clean = raw?.trim().orEmpty()
+            if (clean.isEmpty()) return "unknown"
+            return if (clean.lowercase() in ALLOWED_HEIGHT_CONVENTIONS) clean.lowercase() else groupId("hc", clean)
+        }
+
+        fun stopReason(raw: String?): String? {
+            val clean = raw?.trim() ?: return null
+            if (clean.isEmpty()) return null
+            return if (clean.lowercase() in ALLOWED_STOP_REASONS) clean.lowercase() else "redacted_reason"
+        }
+
+        fun decisionReason(raw: String?): String? {
+            val clean = raw?.trim() ?: return null
+            if (clean.isEmpty()) return null
+            val lower = clean.lowercase()
+            return if (lower in ALLOWED_VISIT_REASONS || lower in ALLOWED_DECISION_REASONS || lower in ALLOWED_STOP_REASONS) lower else "redacted_reason"
+        }
+
+        fun decisionReasons(rawList: List<String>): List<String> =
+            rawList.mapNotNull { decisionReason(it) }
+
+        fun provenance(raw: String): String {
+            val clean = raw.trim()
+            if (clean.isEmpty()) return "unknown"
+            return if (PROVENANCE_REGEX.matches(clean)) clean else "redacted_provenance"
+        }
+
+        fun conditionsJson(rawJson: String?): String {
+            if (rawJson.isNullOrBlank()) return "{}"
+            val parsed = runCatching { StrictJson.parseObject(rawJson) }.getOrNull() ?: return "{}"
+            val safe = LinkedHashMap<String, Any?>()
+            for ((k, v) in parsed) {
+                val keyLower = k.trim().lowercase()
+                if (keyLower !in ALLOWED_CONDITION_KEYS) continue
+                if (v !is String) continue
+                val valClean = v.trim()
+                safe[keyLower] = when (keyLower) {
+                    "mounting" -> mounting(valClean)
+                    else -> if (valClean.lowercase() in ALLOWED_CONDITION_VALUES) valClean.lowercase() else groupId("cond_$keyLower", valClean)
+                }
+            }
+            return StrictJson.encode(safe)
+        }
+
+        companion object {
+            private val ALLOWED_ORIENTATIONS = setOf("flat-face-up-portrait", "flat-face-up", "upright-portrait", "upright", "flat", "unknown")
+            private val ALLOWED_MOUNTINGS = setOf("resting-flat", "tripod", "handheld", "unknown")
+            private val ALLOWED_HEIGHT_CONVENTIONS = setOf("table-height", "above-floor", "above-surface", "floor_mm", "surface_mm", "imported", "unknown")
+            private val ALLOWED_STOP_REASONS = setOf("blocked_by_user", "inaccessible", "rejected", "completed", "pending", "skipped", "pass_ended_partial")
+            private val ALLOWED_VISIT_REASONS = setOf(
+                "none", "too_short", "too_few_samples", "sample_rate_low", "dropped_samples",
+                "jitter_high", "motion_detected", "handling_detected", "unvalidated_device",
+                "sensor_unavailable", "clock_unstable", "inaccessible", "blocked_by_user",
+                "fit_withheld", "cancelled"
+            )
+            private val ALLOWED_DECISION_REASONS = setOf(
+                "exploratory_alias_possible", "missing_gyroscope", "missing_accelerometer",
+                "stillness_unverified", "motion_excessive", "motion_borderline",
+                "unvalidated_device_profile", "fit_unavailable", "fit_withheld",
+                "rate_below_minimum", "duration_too_short", "excessive_drops",
+                "excessive_jitter", "clock_non_monotonic", "overflow",
+                "sample_count_low", "user_inaccessible", "diagnostic_only",
+                "qualified", "rejected", "unavailable", "none"
+            )
+            private val PROVENANCE_REGEX = Regex("^[a-zA-Z0-9_.:;/-]{1,128}$")
+            private val ALLOWED_CONDITION_KEYS = setOf("mounting", "display_brightness", "charging_state", "radio_state", "thermal_state", "screen_state", "power_mode")
+            private val ALLOWED_CONDITION_VALUES = setOf(
+                "resting-flat", "tripod", "handheld", "low", "medium", "high", "auto",
+                "charging", "battery", "airplane", "wifi_only", "normal", "cool", "warm", "hot",
+                "on", "off", "unknown"
+            )
+        }
+    }
+
     fun exportToStream(selection: ExportSelection, output: OutputStream): ExportResult {
         require(selection.visitIds.isNotEmpty()) { "empty_export_selection" }
         val selectedVisits = store.listVisits()
             .filter { it.visitId in selection.visitIds }
             .sortedBy { store.getVisitContext(it.visitId)?.localCommitSeq ?: it.createdWallMs }
         require(selectedVisits.isNotEmpty()) { "selected_visits_not_found" }
+        val sanitizer = if (selection.deIdentify) DeIdentifySanitizer() else null
 
         val visitRemap = LinkedHashMap<String, String>()
         val pointRemap = LinkedHashMap<String, String>()
@@ -528,7 +630,7 @@ class ExchangeService(
                         "role" to st.role,
                         "state" to if (st.selectedVisitId != null && mappedSel == null) "pending" else st.state.wireName,
                         "selected_visit_id" to mappedSel,
-                        "reason" to st.reason
+                        "reason" to (sanitizer?.stopReason(st.reason) ?: st.reason)
                     )
                 )
             }
@@ -543,7 +645,7 @@ class ExchangeService(
                     "room_id" to expRoomId,
                     "alias" to if (selection.deIdentify) expRoomId else room.alias,
                     "is_grid" to room.isGrid,
-                    "height_convention" to room.heightConvention,
+                    "height_convention" to (sanitizer?.heightConvention(room.heightConvention) ?: room.heightConvention),
                     "geometry_rev" to room.currentGeometryRev
                 )
             )
@@ -589,6 +691,12 @@ class ExchangeService(
             val relStart = (v.startNs - origin).coerceAtLeast(0L)
             val relEnd = (v.endNs - origin).coerceAtLeast(relStart)
 
+            val rawOrientation = vc?.orientation ?: sess?.orientation ?: "unknown"
+            val rawMarker = vc?.handsetMarker ?: "unknown"
+            val rawHeightConv = vc?.heightConvention ?: "unknown"
+            val rawMounting = vc?.mounting ?: "unknown"
+            val rawSurface = vc?.surfaceLabel ?: "unknown"
+            val rawConditions = vc?.conditionsJson ?: sess?.conditionsJson ?: "{}"
             val visitObj = linkedMapOf<String, Any?>(
                 "visit_id" to evId,
                 "room_id" to roomRemap[v.roomId]!!,
@@ -599,17 +707,17 @@ class ExchangeService(
                 "source_seq" to (vc?.sourceSeq ?: (orderIdx + 1).toLong()).toString(),
                 "role" to v.role,
                 "decision" to v.decision,
-                "reason" to v.reason,
+                "reason" to (sanitizer?.decisionReason(v.reason) ?: v.reason),
                 "clock_domain" to v.clockDomain,
                 "start_ns" to relStart.toString(),
                 "end_ns" to relEnd.toString(),
-                "orientation" to (vc?.orientation ?: sess?.orientation ?: "unknown"),
-                "handset_marker" to (vc?.handsetMarker ?: "unknown"),
+                "orientation" to (sanitizer?.orientation(rawOrientation) ?: rawOrientation),
+                "handset_marker" to (sanitizer?.marker(rawMarker) ?: rawMarker),
                 "height_mm" to vc?.heightMm,
-                "height_convention" to (vc?.heightConvention ?: "unknown"),
-                "mounting" to (vc?.mounting ?: "unknown"),
-                "surface_label" to (vc?.surfaceLabel ?: "unknown"),
-                "conditions_json" to (vc?.conditionsJson ?: sess?.conditionsJson ?: "{}"),
+                "height_convention" to (sanitizer?.heightConvention(rawHeightConv) ?: rawHeightConv),
+                "mounting" to (sanitizer?.mounting(rawMounting) ?: rawMounting),
+                "surface_label" to (sanitizer?.surface(rawSurface) ?: rawSurface),
+                "conditions_json" to (sanitizer?.conditionsJson(rawConditions) ?: rawConditions),
                 "pass_direction" to (sess?.passDirection ?: "single"),
                 "policy_rev" to (vc?.policyRev ?: selection.policyVersion),
                 "settings_rev" to (vc?.settingsRev ?: selection.settingsRevision),
@@ -634,7 +742,7 @@ class ExchangeService(
                         "state" to r.fieldState.name.lowercase(),
                         "origin" to r.origin.name.lowercase(),
                         "value" to r.value,
-                        "reason" to r.reason,
+                        "reason" to (sanitizer?.decisionReason(r.reason) ?: r.reason),
                         "quality_flags" to r.qualityFlags,
                         "spread_q10" to r.spreadQ10,
                         "spread_q90" to r.spreadQ90,
@@ -656,10 +764,10 @@ class ExchangeService(
                             "baseline_ok" to cd.baselineOk,
                             "reference_ok" to cd.referenceOk,
                             "fit_ok" to cd.fitOk,
-                            "reasons" to cd.reasons,
+                            "reasons" to (sanitizer?.decisionReasons(cd.reasons) ?: cd.reasons),
                             "coverage_frac" to cd.coverageFrac,
-                            "motion_status" to cd.motionStatus,
-                            "support_provenance" to cd.supportProvenance
+                            "motion_status" to (sanitizer?.decisionReason(cd.motionStatus) ?: cd.motionStatus),
+                            "support_provenance" to (sanitizer?.provenance(cd.supportProvenance) ?: cd.supportProvenance)
                         )
                     )
                 }
@@ -707,13 +815,30 @@ class ExchangeService(
             }
         }
 
-        // Export comparisons whose current & source readings are ALL inside the selected closure.
+        // Export comparisons whose current & source readings are ALL inside the selected closure
+        // and whose comparability can be reconstructed cleanly under de-identification.
+        val readingToVisitId = HashMap<String, String>()
+        for (v in selectedVisits) {
+            for (r in store.listReadingsForVisit(v.visitId)) {
+                readingToVisitId[r.readingId] = v.visitId
+            }
+        }
         val comparisonsJson = mutableListOf<LinkedHashMap<String, Any?>>()
+        var withheldComparisons = 0
         for (cmp in store.listComparisons(includeInvalidated = false)) {
             val expCur = readingRemap[cmp.currentReadingId] ?: continue
             val expBases = cmp.baselineReadingIds.mapNotNull { readingRemap[it] }
             val expRefs = cmp.referenceReadingIds.mapNotNull { readingRemap[it] }
             if (expBases.size != cmp.baselineReadingIds.size || expRefs.size != cmp.referenceReadingIds.size) continue
+            if (selection.deIdentify) {
+                val involvedVisits = (listOf(cmp.currentReadingId) + cmp.baselineReadingIds + cmp.referenceReadingIds)
+                    .mapNotNull { readingToVisitId[it] }
+                val allReconstructible = involvedVisits.all { vid -> contextsByVisit[vid]?.contextKnown == true }
+                if (!allReconstructible) {
+                    withheldComparisons++
+                    continue
+                }
+            }
             comparisonsJson.add(
                 linkedMapOf(
                     "comparison_id" to "cmp_${comparisonsJson.size + 1}",
@@ -756,10 +881,14 @@ class ExchangeService(
             )
         )
 
-        if (selection.includeDiary) {
-            val allDiary = diaryStore.listEntries()
+        val selectedDiaries = if (selection.includeDiary && selection.diaryIds.isNotEmpty()) {
+            diaryStore.listEntries().filter { it.diaryId in selection.diaryIds }
+        } else {
+            emptyList()
+        }
+        if (selectedDiaries.isNotEmpty()) {
             val diaryRemap = LinkedHashMap<String, String>()
-            val entries = allDiary.mapIndexed { idx, d ->
+            val entries = selectedDiaries.mapIndexed { idx, d ->
                 val expId = "d${idx + 1}"
                 diaryRemap[d.diaryId] = expId
                 // W07/F16: Under de-identification remove alias, activity, interruptions, and private note!
@@ -772,6 +901,7 @@ class ExchangeService(
                     "note" to if (selection.deIdentify) null else d.note
                 )
             }
+            // Include a diary pair ONLY when BOTH endpoints are explicitly authorized in selection.diaryIds!
             val pairs = diaryStore.listPairs().mapNotNull { p ->
                 val a = diaryRemap[p.firstDiaryId] ?: return@mapNotNull null
                 val b = diaryRemap[p.secondDiaryId] ?: return@mapNotNull null
@@ -798,12 +928,16 @@ class ExchangeService(
                 add("local_ids_pseudonymized")
                 add("room_and_point_aliases_redacted")
                 add("exact_wall_timestamps_stripped")
+                add("free_text_attributes_grouped")
+                add("stop_and_visit_reasons_allowlisted")
+                add("conditions_allowlisted")
                 add("diary_free_text_redacted")
             }
         }
         val omissions = buildList {
             if (omittedRaw) add("raw_csv_omitted_or_expired")
-            if (!selection.includeDiary) add("diary_excluded")
+            if (selectedDiaries.isEmpty()) add("diary_excluded")
+            if (withheldComparisons > 0) add("comparisons_withheld_for_unreconstructible_context:$withheldComparisons")
         }
 
         val manifest = linkedMapOf<String, Any?>(
@@ -819,7 +953,7 @@ class ExchangeService(
             "profile_group" to if (selection.deIdentify) "deidentified-local" else "local-device",
             "de_identified" to selection.deIdentify,
             "includes_raw" to payloads.keys.any { it.startsWith("raw/") },
-            "includes_diary" to selection.includeDiary,
+            "includes_diary" to payloads.containsKey("diary.json"),
             "redactions" to redactions,
             "omissions" to omissions,
             "provider_sync_warning" to "Destination document provider may sync exported copies independently.",

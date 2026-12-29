@@ -517,7 +517,7 @@ class FieldLabController(
                 recordNs = 12_000_000_000L,
                 retention = retention,
                 includeImu = true,
-                operatingConditions = linkedMapOf("mounting" to mounting, "surface" to surfaceLabel),
+                operatingConditions = linkedMapOf("mounting" to mounting.trim().ifEmpty { "resting-flat" }),
                 passId = passId,
                 stopId = stopId,
                 passRole = passRole,
@@ -743,12 +743,12 @@ class FieldLabController(
             confirmed.selection.includeDiary == includeDiary &&
             confirmed.selection.deIdentify == deIdentify
 
-        if (!matchesConfirmed || confirmed == null) {
+        if (!matchesConfirmed) {
             pendingConfirmedExport = null
             postStatus("Confirm an up-to-date export preview for selected visits before exporting.")
             return
         }
-        pendingConfirmedExport = confirmed
+        pendingConfirmedExport = confirmed!!
         _effect.value = UiEffect.LaunchExportPicker(effectSeq.incrementAndGet(), "fieldlab-survey-v2.zip")
     }
 
@@ -766,7 +766,7 @@ class FieldLabController(
             confirmed.dataRevision == dataRev.get() &&
             cur.exportPreview == confirmed &&
             cur.selectedExportVisitIds == confirmed.selection.visitIds
-        if (!validNow || confirmed == null) {
+        if (!validNow) {
             runCatching { output.close() }
             invalidateExportPreview()
             _state.update {
@@ -777,13 +777,14 @@ class FieldLabController(
             }
             return
         }
+        val approved = confirmed!!
         ioExecutor(Runnable {
             val msg = runCatching {
                 output.use { stream ->
-                    if (exportPreviewSeq.get() != confirmed.requestGeneration || dataRev.get() != confirmed.dataRevision) {
+                    if (exportPreviewSeq.get() != approved.requestGeneration || dataRev.get() != approved.dataRevision) {
                         throw IllegalStateException("Source data or selection changed before export write")
                     }
-                    val res = exchangeService.exportToStream(confirmed.selection, stream)
+                    val res = exchangeService.exportToStream(approved.selection, stream)
                     "Exported v${res.schemaVersion} (${res.entryNames.size} entries, ${res.bytesWritten} B), SHA=${res.packageSha256.take(12)}. ${res.omittedDependenciesNote ?: ""}"
                 }
             }.getOrElse {
