@@ -207,7 +207,7 @@ object ComparisonEngine {
             val cv = c.value
             if (cv == null || !cv.isFinite()) continue
 
-            val reasons = checkCompatibility(current, c)
+            val reasons = checkCompatibility(current, c, allowUnverifiedProfile = request.allowDescriptiveUnvalidated)
             if (reasons.isNotEmpty()) {
                 mismatchReasons.addAll(reasons)
                 continue
@@ -238,7 +238,8 @@ object ComparisonEngine {
         val rawDelta = curVal!! - baseMed
         val mad = MagneticQuality.mad(values, baseMed)
         val isDescriptiveOnly = current.qualification != QualificationLevel.QUALIFIED ||
-            matched.any { it.qualification != QualificationLevel.QUALIFIED }
+            !current.profileVerified ||
+            matched.any { it.qualification != QualificationLevel.QUALIFIED || !it.profileVerified }
 
         val floor = validatedRepeatabilityFloor?.takeIf { it.isFinite() && it > 0.0 }
         var robustScale: Double? = null
@@ -304,14 +305,18 @@ object ComparisonEngine {
         )
     }
 
-    fun checkCompatibility(a: ComparableVisitReading, b: ComparableVisitReading): List<String> = buildList {
+    fun checkCompatibility(
+        a: ComparableVisitReading,
+        b: ComparableVisitReading,
+        allowUnverifiedProfile: Boolean = false
+    ): List<String> = buildList {
         if (!a.contextKnown || !b.contextKnown) add("context_unknown")
         if (a.roomId != b.roomId) add("room_mismatch")
         if (a.geometryRev != b.geometryRev) add("geometry_rev_mismatch")
         if (a.pointId != b.pointId) add("point_mismatch")
         if (a.lineageId != b.lineageId) add("acquisition_lineage_mismatch")
         if (a.profileId != b.profileId) add("device_profile_mismatch")
-        if (!a.profileVerified || !b.profileVerified) add("unverified_device_profile")
+        if (!allowUnverifiedProfile && (!a.profileVerified || !b.profileVerified)) add("unverified_device_profile")
         if (a.mode != b.mode) add("mode_mismatch")
         if (a.quantity != b.quantity) add("quantity_mismatch")
         if (a.unit != b.unit) add("unit_mismatch")
