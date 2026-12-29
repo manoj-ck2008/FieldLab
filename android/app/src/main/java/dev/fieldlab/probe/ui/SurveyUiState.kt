@@ -5,9 +5,9 @@ import dev.fieldlab.probe.capture.CameraLensInventory
 import dev.fieldlab.probe.capture.LuxReading
 import dev.fieldlab.probe.capture.WifiLiveState
 import dev.fieldlab.probe.data.ChannelObservationRecord
+import dev.fieldlab.probe.data.ConfirmedExportPreview
 import dev.fieldlab.probe.data.DiaryEntry
 import dev.fieldlab.probe.data.DiaryPairRecord
-import dev.fieldlab.probe.data.ExportPlanPreview
 import dev.fieldlab.probe.data.ImportPreview
 import dev.fieldlab.probe.data.PassMapProjection
 import dev.fieldlab.probe.data.PointRecord
@@ -87,11 +87,32 @@ data class SurveyUiState(
     val nextPointRecommendation: NextPointRecommendation? = null,
     val opticsSelfTestOutput: String? = null,
     val selectedExportVisitIds: Set<String> = emptySet(),
-    val exportPreview: ExportPlanPreview? = null,
+    val selectedExportDiaryIds: Set<String> = emptySet(),
+    val exportIncludeRaw: Boolean = false,
+    val exportIncludeDiary: Boolean = false,
+    val exportDeIdentify: Boolean = true,
+    val exportPreview: ConfirmedExportPreview? = null,
     val importPreview: ImportPreview? = null,
     val lastStatusMessage: String? = null,
     val interruptedDraftNotice: String? = null
 ) {
     val activeRoom: RoomRecord?
         get() = rooms.firstOrNull { it.roomId == selectedRoomId } ?: rooms.firstOrNull()
+
+    val canPreviewExport: Boolean
+        get() = selectedExportVisitIds.isNotEmpty()
+
+    val canLaunchConfirmedExport: Boolean
+        get() {
+            val confirmed = exportPreview ?: return false
+            if (selectedExportVisitIds.isEmpty()) return false
+            val sel = confirmed.selection
+            val expectedDiaries = if (exportIncludeDiary) selectedExportDiaryIds else emptySet()
+            return confirmed.dataRevision == dataRevision &&
+                sel.visitIds == selectedExportVisitIds &&
+                sel.diaryIds == expectedDiaries &&
+                sel.includeRawCsv == exportIncludeRaw &&
+                sel.includeDiary == exportIncludeDiary &&
+                sel.deIdentify == exportDeIdentify
+        }
 }

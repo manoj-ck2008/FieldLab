@@ -22,6 +22,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -30,9 +31,9 @@ import dev.fieldlab.probe.capture.CameraLensInventory
 import dev.fieldlab.probe.capture.LuxReading
 import dev.fieldlab.probe.capture.WifiLiveState
 import dev.fieldlab.probe.data.ChannelObservationRecord
+import dev.fieldlab.probe.data.ConfirmedExportPreview
 import dev.fieldlab.probe.data.DiaryEntry
 import dev.fieldlab.probe.data.DiaryPairRecord
-import dev.fieldlab.probe.data.ExportPlanPreview
 import dev.fieldlab.probe.data.RoomRecord
 import dev.fieldlab.probe.data.VisitRecord
 import dev.fieldlab.probe.evidence.EvidenceCard
@@ -310,12 +311,22 @@ fun EvidenceScreen(
 fun HistoryAndSettingsScreen(
     rooms: List<RoomRecord>,
     visits: List<VisitRecord>,
+    diaryEntries: List<DiaryEntry>,
     pointLabels: Map<String, String>,
     selectedExportVisitIds: Set<String>,
-    exportPreview: ExportPlanPreview?,
+    selectedExportDiaryIds: Set<String>,
+    exportIncludeRaw: Boolean,
+    exportIncludeDiary: Boolean,
+    exportDeIdentify: Boolean,
+    exportPreview: ConfirmedExportPreview?,
+    canPreviewExport: Boolean,
+    canLaunchExport: Boolean,
     statusMessage: String?,
     onToggleExportVisit: (String) -> Unit,
     onSelectAllExportVisits: (Boolean) -> Unit,
+    onToggleExportDiary: (String) -> Unit,
+    onSelectAllExportDiary: (Boolean) -> Unit,
+    onChangeExportOptions: (includeRaw: Boolean, includeDiary: Boolean, deIdentify: Boolean) -> Unit,
     onPreviewExport: (includeRaw: Boolean, includeDiary: Boolean, deIdentify: Boolean) -> Unit,
     onExportPackage: (includeRaw: Boolean, includeDiary: Boolean, deIdentify: Boolean) -> Unit,
     onImportPackage: (retainRawOptIn: Boolean) -> Unit,
@@ -329,9 +340,6 @@ fun HistoryAndSettingsScreen(
     onBack: () -> Unit
 ) {
     var searchQuery by rememberSaveable { mutableStateOf("") }
-    var includeRaw by rememberSaveable { mutableStateOf(false) }
-    var includeDiary by rememberSaveable { mutableStateOf(false) }
-    var deIdentify by rememberSaveable { mutableStateOf(true) }
     var retainRawOnImport by rememberSaveable { mutableStateOf(false) }
     var confirmEraseAll by rememberSaveable { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<RoomRecord?>(null) }
@@ -358,24 +366,63 @@ fun HistoryAndSettingsScreen(
 
         LabCard(title = "Export / import (Exchange v2 ZIP)") {
             Text(
-                "Selected visits: ${selectedExportVisitIds.size} of ${visits.size} (unselected visits and notes are never exported).",
-                style = MaterialTheme.typography.bodySmall
+                "Selected visits: ${selectedExportVisitIds.size} of ${visits.size} (empty selection exports nothing).",
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.testTag("export_selected_count")
             )
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { onSelectAllExportVisits(true) }, modifier = Modifier.weight(1f)) { Text("Select all", maxLines = 1) }
-                OutlinedButton(onClick = { onSelectAllExportVisits(false) }, modifier = Modifier.weight(1f)) { Text("Clear", maxLines = 1) }
+                OutlinedButton(
+                    onClick = { onSelectAllExportVisits(true) },
+                    modifier = Modifier.weight(1f).testTag("export_select_all")
+                ) { Text("Select all", maxLines = 1) }
+                OutlinedButton(
+                    onClick = { onSelectAllExportVisits(false) },
+                    modifier = Modifier.weight(1f).testTag("export_clear")
+                ) { Text("Clear", maxLines = 1) }
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(checked = deIdentify, onCheckedChange = { deIdentify = it })
-                Text("De-identify aliases, IDs, timestamps & diary text", style = MaterialTheme.typography.bodySmall)
+                Checkbox(
+                    checked = exportDeIdentify,
+                    onCheckedChange = { onChangeExportOptions(exportIncludeRaw, exportIncludeDiary, it) }
+                )
+                Text("De-identify aliases, IDs, timestamps, free text & diary text", style = MaterialTheme.typography.bodySmall)
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(checked = includeRaw, onCheckedChange = { includeRaw = it })
+                Checkbox(
+                    checked = exportIncludeRaw,
+                    onCheckedChange = { onChangeExportOptions(it, exportIncludeDiary, exportDeIdentify) }
+                )
                 Text("Include retained raw CSVs (opt-in)", style = MaterialTheme.typography.bodySmall)
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(checked = includeDiary, onCheckedChange = { includeDiary = it })
-                Text("Include separate diary entries (opt-in)", style = MaterialTheme.typography.bodySmall)
+                Checkbox(
+                    checked = exportIncludeDiary,
+                    onCheckedChange = { onChangeExportOptions(exportIncludeRaw, it, exportDeIdentify) }
+                )
+                Text("Include explicitly selected diary entries (opt-in)", style = MaterialTheme.typography.bodySmall)
+            }
+            if (exportIncludeDiary) {
+                Text(
+                    "Selected diary entries: ${selectedExportDiaryIds.size} of ${diaryEntries.size} (pairs export only when both entries are selected).",
+                    style = MaterialTheme.typography.labelSmall,
+                    modifier = Modifier.testTag("export_selected_diary_count")
+                )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { onSelectAllExportDiary(true) }, modifier = Modifier.weight(1f)) { Text("Select all diary", maxLines = 1) }
+                    OutlinedButton(onClick = { onSelectAllExportDiary(false) }, modifier = Modifier.weight(1f)) { Text("Clear diary", maxLines = 1) }
+                }
+                diaryEntries.forEach { d ->
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Checkbox(
+                            checked = d.diaryId in selectedExportDiaryIds,
+                            onCheckedChange = { onToggleExportDiary(d.diaryId) }
+                        )
+                        Text(
+                            "Comfort ${d.comfortRating}/5 . id=${d.diaryId.take(8)}",
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    }
+                }
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(checked = retainRawOnImport, onCheckedChange = { retainRawOnImport = it })
@@ -383,22 +430,27 @@ fun HistoryAndSettingsScreen(
             }
             Text("Warning: destination document providers may sync exported files independently.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             OutlinedButton(
-                onClick = { onPreviewExport(includeRaw, includeDiary, deIdentify) },
-                enabled = visits.isNotEmpty(),
-                modifier = Modifier.fillMaxWidth()
+                onClick = { onPreviewExport(exportIncludeRaw, exportIncludeDiary, exportDeIdentify) },
+                enabled = canPreviewExport,
+                modifier = Modifier.fillMaxWidth().testTag("export_preview_button")
             ) { Text("Preview export selection") }
             if (exportPreview != null) {
+                val p = exportPreview.preview
                 Text(
-                    "Preview: ${exportPreview.selectedVisitCount} visits, ${exportPreview.roomCount} rooms, ${exportPreview.passCount} passes, ${exportPreview.rawAvailableCount} raw CSVs, ${exportPreview.diaryEntryCount} diary.",
+                    "Preview: ${p.selectedVisitCount} visits, ${p.roomCount} rooms, ${p.passCount} passes, ${p.rawAvailableCount} raw CSVs, ${p.diaryEntryCount} diary.",
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontFamily.Monospace
                 )
-                exportPreview.omissions.forEach { om ->
+                p.omissions.forEach { om ->
                     Text("- $om", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = { onExportPackage(includeRaw, includeDiary, deIdentify) }, enabled = visits.isNotEmpty(), modifier = Modifier.weight(1f)) {
+                Button(
+                    onClick = { onExportPackage(exportIncludeRaw, exportIncludeDiary, exportDeIdentify) },
+                    enabled = canLaunchExport,
+                    modifier = Modifier.weight(1f).testTag("export_zip_button")
+                ) {
                     Text("Export ZIP")
                 }
                 OutlinedButton(onClick = { onImportPackage(retainRawOnImport) }, modifier = Modifier.weight(1f)) {

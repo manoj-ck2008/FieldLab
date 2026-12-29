@@ -1,10 +1,13 @@
 package dev.fieldlab.probe
 
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -109,14 +112,23 @@ class FieldLabUiInstrumentedTest {
         }
         rule.onNodeWithText("Back").performClick()
 
-        // Navigate to History & Privacy, verify Export preview, Import, and Delete all cleanup.
+        // Navigate to History & Privacy, verify F16 empty selection disables Preview & Export,
+        // Select all -> Clear -> 0 selected -> Preview & Export disabled, then Select all -> Preview -> Export enabled!
         rule.onNodeWithText("History").performScrollTo().performClick()
         rule.onNodeWithText("History, export & privacy").assertIsDisplayed()
-        rule.onNodeWithText("Preview export selection").performScrollTo().performClick()
+        rule.onNodeWithTag("export_select_all").performScrollTo().performClick()
+        rule.onNodeWithTag("export_clear").performScrollTo().performClick()
+        rule.onNodeWithTag("export_selected_count").performScrollTo().assertIsDisplayed()
+        rule.onNodeWithText("Selected visits: 0 of", substring = true).assertIsDisplayed()
+        rule.onNodeWithTag("export_preview_button").performScrollTo().assertIsNotEnabled()
+        rule.onNodeWithTag("export_zip_button").performScrollTo().assertIsNotEnabled()
+
+        rule.onNodeWithTag("export_select_all").performScrollTo().performClick()
+        rule.onNodeWithTag("export_preview_button").performScrollTo().assertIsEnabled().performClick()
         rule.waitUntil(5_000) {
             rule.onAllNodes(hasText("Preview:", substring = true)).fetchSemanticsNodes().isNotEmpty()
         }
-        rule.onNodeWithText("Export ZIP").performScrollTo().assertIsDisplayed()
+        rule.onNodeWithTag("export_zip_button").performScrollTo().assertIsEnabled()
         rule.onNodeWithText("Import ZIP").performScrollTo().assertIsDisplayed()
         rule.onNodeWithText("Delete all local data").performScrollTo().performClick()
         rule.onNodeWithText("Confirm delete all").performScrollTo().performClick()

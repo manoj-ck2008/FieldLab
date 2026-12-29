@@ -23,6 +23,7 @@ import kotlin.math.floor
 
 data class ExportSelection(
     val visitIds: Set<String>,
+    val diaryIds: Set<String> = emptySet(),
     val includeRawCsv: Boolean = false,
     val includeDiary: Boolean = false,
     val deIdentify: Boolean = true,
@@ -31,6 +32,18 @@ data class ExportSelection(
     val policyVersion: String = EligibilityPolicy.DEFAULT_POLICY_REV,
     val settingsRevision: Int = 1,
     val schemaVersion: Int = ExchangeCodec.SCHEMA_VERSION_V2
+) {
+    fun immutableCopy(): ExportSelection = copy(
+        visitIds = java.util.Collections.unmodifiableSet(LinkedHashSet(visitIds)),
+        diaryIds = java.util.Collections.unmodifiableSet(LinkedHashSet(diaryIds))
+    )
+}
+
+data class ConfirmedExportPreview(
+    val requestGeneration: Long,
+    val dataRevision: Long,
+    val selection: ExportSelection,
+    val preview: ExportPlanPreview
 )
 
 data class ExportPlanPreview(
@@ -409,7 +422,9 @@ class ExchangeService(
     private val clockWallMs: () -> Long = { System.currentTimeMillis() }
 ) {
     fun planExport(selection: ExportSelection): ExportPlanPreview {
+        require(selection.visitIds.isNotEmpty()) { "empty_export_selection" }
         val selectedVisits = store.listVisits().filter { it.visitId in selection.visitIds }
+        require(selectedVisits.isNotEmpty()) { "selected_visits_not_found" }
         val rooms = selectedVisits.map { it.roomId }.distinct()
         val contexts = selectedVisits.mapNotNull { store.getVisitContext(it.visitId) }
         val passes = contexts.mapNotNull { it.passId }.distinct()
@@ -423,12 +438,14 @@ class ExchangeService(
                 rawUnavail++
             }
         }
-        val diaryCount = if (selection.includeDiary) diaryStore.listEntries().size else 0
+        val diaryCount = if (selection.includeDiary && selection.diaryIds.isNotEmpty()) {
+            diaryStore.listEntries().count { it.diaryId in selection.diaryIds }
+        } else 0
         val omissions = buildList {
             if (!selection.includeRawCsv) add("Raw CSV omitted by selection; recomputation unavailable on destination.")
             else if (rawUnavail > 0) add("$rawUnavail selected visit(s) lack available raw chunks (expired or summary-only).")
-            if (!selection.includeDiary) add("Comfort diary excluded (opt-in required).")
-            if (selection.deIdentify) add("Aliases, local IDs, exact wall timestamps, and diary free text stripped.")
+            if (!selection.includeDiary || diaryCount == 0) add("Comfort diary excluded (explicit entry selection required).")
+            if (selection.deIdentify) add("Aliases, local IDs, exact wall timestamps, free text, and diary text stripped.")
         }
         return ExportPlanPreview(
             selectedVisitCount = selectedVisits.size,
@@ -444,9 +461,11 @@ class ExchangeService(
     }
 
     fun exportToStream(selection: ExportSelection, output: OutputStream): ExportResult {
+        require(selection.visitIds.isNotEmpty()) { "empty_export_selection" }
         val selectedVisits = store.listVisits()
             .filter { it.visitId in selection.visitIds }
             .sortedBy { store.getVisitContext(it.visitId)?.localCommitSeq ?: it.createdWallMs }
+        require(selectedVisits.isNotEmpty()) { "selected_visits_not_found" }
 
         val visitRemap = LinkedHashMap<String, String>()
         val pointRemap = LinkedHashMap<String, String>()

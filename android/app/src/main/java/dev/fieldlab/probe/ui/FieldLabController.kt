@@ -8,6 +8,7 @@ import dev.fieldlab.probe.capture.LuxReading
 import dev.fieldlab.probe.capture.PoseSpec
 import dev.fieldlab.probe.capture.RetentionChoice
 import dev.fieldlab.probe.capture.WifiLiveState
+import dev.fieldlab.probe.data.ConfirmedExportPreview
 import dev.fieldlab.probe.data.DeviceProfileSpec
 import dev.fieldlab.probe.data.DiaryStore
 import dev.fieldlab.probe.data.ExchangeService
@@ -84,10 +85,11 @@ class FieldLabController(
     private val readSeq = AtomicLong(0L)
     private val dataRev = AtomicLong(0L)
     private val effectSeq = AtomicLong(0L)
+    private val exportPreviewSeq = AtomicLong(0L)
     private val wifiLegSession = WifiLegSession()
 
     @Volatile
-    private var pendingExportSelection: ExportSelection? = null
+    private var pendingConfirmedExport: ConfirmedExportPreview? = null
 
     @Volatile
     private var pendingReviewedBundle: ReviewedVisitBundle? = null
@@ -148,12 +150,14 @@ class FieldLabController(
         } else {
             restoredScreen
         }
+        invalidateExportPreview()
         _state.update {
             it.copy(
                 screen = safeScreen,
                 selectedRoomId = roomId ?: it.selectedRoomId,
                 activePassId = passId ?: it.activePassId,
                 compareVisitId = compareVisitId ?: it.compareVisitId,
+                exportPreview = null,
                 interruptedDraftNotice = interruptedNotice ?: it.interruptedDraftNotice
             )
         }
@@ -270,18 +274,54 @@ class FieldLabController(
         }
     }
 
+    private fun invalidateExportPreview() {
+        exportPreviewSeq.incrementAndGet()
+        pendingConfirmedExport = null
+    }
+
     fun toggleExportVisitSelection(visitId: String) {
+        invalidateExportPreview()
         _state.update { cur ->
             val next = cur.selectedExportVisitIds.toMutableSet()
             if (!next.add(visitId)) next.remove(visitId)
-            cur.copy(selectedExportVisitIds = next, exportPreview = null)
+            cur.copy(selectedExportVisitIds = next.toSet(), exportPreview = null)
         }
     }
 
     fun setAllExportVisitsSelected(selected: Boolean) {
+        invalidateExportPreview()
         _state.update { cur ->
             val next = if (selected) cur.allVisits.map { it.visitId }.toSet() else emptySet()
             cur.copy(selectedExportVisitIds = next, exportPreview = null)
+        }
+    }
+
+    fun toggleExportDiarySelection(diaryId: String) {
+        invalidateExportPreview()
+        _state.update { cur ->
+            val next = cur.selectedExportDiaryIds.toMutableSet()
+            if (!next.add(diaryId)) next.remove(diaryId)
+            cur.copy(selectedExportDiaryIds = next.toSet(), exportPreview = null)
+        }
+    }
+
+    fun setAllExportDiarySelected(selected: Boolean) {
+        invalidateExportPreview()
+        _state.update { cur ->
+            val next = if (selected) cur.diaryEntries.map { it.diaryId }.toSet() else emptySet()
+            cur.copy(selectedExportDiaryIds = next, exportPreview = null)
+        }
+    }
+
+    fun setExportOptions(includeRaw: Boolean, includeDiary: Boolean, deIdentify: Boolean) {
+        invalidateExportPreview()
+        _state.update { cur ->
+            cur.copy(
+                exportIncludeRaw = includeRaw,
+                exportIncludeDiary = includeDiary,
+                exportDeIdentify = deIdentify,
+                exportPreview = null
+            )
         }
     }
 
@@ -626,49 +666,131 @@ class FieldLabController(
     }
 
     fun previewExport(includeRaw: Boolean, includeDiary: Boolean, deIdentify: Boolean) {
-        val ids = _state.value.selectedExportVisitIds.ifEmpty { _state.value.allVisits.map { it.visitId }.toSet() }
+        val reqGen = exportPreviewSeq.incrementAndGet()
+        pendingConfirmedExport = null
+        _state.update { cur ->
+            cur.copy(
+                exportIncludeRaw = includeRaw,
+                exportIncludeDiary = includeDiary,
+                exportDeIdentify = deIdentify,
+                exportPreview = null
+            )
+        }
+        val cur = _state.value
+        val visitIdsSnapshot = cur.selectedExportVisitIds.toSet()
+        if (visitIdsSnapshot.isEmpty()) {
+            postStatus("Select at least one visit to preview export.")
+            return
+        }
+        val diaryIdsSnapshot = if (includeDiary) cur.selectedExportDiaryIds.toSet() else emptySet()
+        val expectedDataRev = dataRev.get()
         val sel = ExportSelection(
-            visitIds = ids,
+            visitIds = visitIdsSnapshot,
+            diaryIds = diaryIdsSnapshot,
             includeRawCsv = includeRaw,
             includeDiary = includeDiary,
             deIdentify = deIdentify,
             appVersion = buildVersion
-        )
+        ).immutableCopy()
+
         ioExecutor(Runnable {
-            val preview = exchangeService.planExport(sel)
-            pendingExportSelection = sel
+            val planResult = runCatching { exchangeService.planExport(sel) }
             uiDispatcher(Runnable {
-                _state.update { it.copy(exportPreview = preview, selectedExportVisitIds = ids) }
+                if (exportPreviewSeq.get() != reqGen || dataRev.get() != expectedDataRev) {
+                    return@Runnable
+                }
+                val latest = _state.value
+                val expectedDiaryNow = if (includeDiary) latest.selectedExportDiaryIds else emptySet()
+                if (latest.selectedExportVisitIds != sel.visitIds ||
+                    expectedDiaryNow != sel.diaryIds ||
+                    latest.exportIncludeRaw != sel.includeRawCsv ||
+                    latest.exportIncludeDiary != sel.includeDiary ||
+                    latest.exportDeIdentify != sel.deIdentify
+                ) {
+                    return@Runnable
+                }
+                planResult.onSuccess { preview ->
+                    val confirmed = ConfirmedExportPreview(
+                        requestGeneration = reqGen,
+                        dataRevision = expectedDataRev,
+                        selection = sel,
+                        preview = preview
+                    )
+                    _state.update { it.copy(exportPreview = confirmed, dataRevision = expectedDataRev) }
+                }.onFailure { err ->
+                    _state.update {
+                        it.copy(
+                            exportPreview = null,
+                            lastStatusMessage = "Export preview unavailable: ${err.message}"
+                        )
+                    }
+                }
             })
         })
     }
 
     fun requestExportLaunch(includeRaw: Boolean, includeDiary: Boolean, deIdentify: Boolean) {
-        val ids = _state.value.selectedExportVisitIds.ifEmpty { _state.value.allVisits.map { it.visitId }.toSet() }
-        pendingExportSelection = ExportSelection(
-            visitIds = ids,
-            includeRawCsv = includeRaw,
-            includeDiary = includeDiary,
-            deIdentify = deIdentify,
-            appVersion = buildVersion
-        )
+        val cur = _state.value
+        val confirmed = cur.exportPreview
+        val expectedDiaryNow = if (includeDiary) cur.selectedExportDiaryIds else emptySet()
+        val matchesConfirmed = confirmed != null &&
+            confirmed.selection.visitIds.isNotEmpty() &&
+            confirmed.requestGeneration == exportPreviewSeq.get() &&
+            confirmed.dataRevision == dataRev.get() &&
+            confirmed.selection.visitIds == cur.selectedExportVisitIds &&
+            confirmed.selection.diaryIds == expectedDiaryNow &&
+            confirmed.selection.includeRawCsv == includeRaw &&
+            confirmed.selection.includeDiary == includeDiary &&
+            confirmed.selection.deIdentify == deIdentify
+
+        if (!matchesConfirmed || confirmed == null) {
+            pendingConfirmedExport = null
+            postStatus("Confirm an up-to-date export preview for selected visits before exporting.")
+            return
+        }
+        pendingConfirmedExport = confirmed
         _effect.value = UiEffect.LaunchExportPicker(effectSeq.incrementAndGet(), "fieldlab-survey-v2.zip")
     }
 
     fun completeExportToStream(output: OutputStream?) {
-        val sel = pendingExportSelection
-        pendingExportSelection = null
-        if (output == null || sel == null) {
+        val confirmed = pendingConfirmedExport
+        pendingConfirmedExport = null
+        if (output == null) {
             postStatus("Export cancelled. Original visits untouched.")
+            return
+        }
+        val cur = _state.value
+        val validNow = confirmed != null &&
+            confirmed.selection.visitIds.isNotEmpty() &&
+            confirmed.requestGeneration == exportPreviewSeq.get() &&
+            confirmed.dataRevision == dataRev.get() &&
+            cur.exportPreview == confirmed &&
+            cur.selectedExportVisitIds == confirmed.selection.visitIds
+        if (!validNow || confirmed == null) {
+            runCatching { output.close() }
+            invalidateExportPreview()
+            _state.update {
+                it.copy(
+                    exportPreview = null,
+                    lastStatusMessage = "Export blocked: selection or source data changed after preview. Refresh preview and try again."
+                )
+            }
             return
         }
         ioExecutor(Runnable {
             val msg = runCatching {
                 output.use { stream ->
-                    val res = exchangeService.exportToStream(sel, stream)
+                    if (exportPreviewSeq.get() != confirmed.requestGeneration || dataRev.get() != confirmed.dataRevision) {
+                        throw IllegalStateException("Source data or selection changed before export write")
+                    }
+                    val res = exchangeService.exportToStream(confirmed.selection, stream)
                     "Exported v${res.schemaVersion} (${res.entryNames.size} entries, ${res.bytesWritten} B), SHA=${res.packageSha256.take(12)}. ${res.omittedDependenciesNote ?: ""}"
                 }
-            }.getOrElse { "Export failed: ${it.message}. Discard incomplete external file." }
+            }.getOrElse {
+                invalidateExportPreview()
+                uiDispatcher(Runnable { _state.update { s -> s.copy(exportPreview = null) } })
+                "Export blocked/failed: ${it.message}. Discard any incomplete external file."
+            }
             postStatus(msg)
         })
     }
@@ -797,21 +919,20 @@ class FieldLabController(
         activePassIdOverride: String? = KEEP_SENTINEL,
         status: String? = null
     ) {
-        dataRev.incrementAndGet()
-        if (selectedRoomIdOverride != KEEP_SENTINEL || activePassIdOverride != KEEP_SENTINEL || status != null) {
-            uiDispatcher(Runnable {
-                _state.update { cur ->
-                    cur.copy(
-                        selectedRoomId = if (selectedRoomIdOverride == KEEP_SENTINEL) cur.selectedRoomId else selectedRoomIdOverride,
-                        activePassId = if (activePassIdOverride == KEEP_SENTINEL) cur.activePassId else activePassIdOverride,
-                        lastStatusMessage = status ?: cur.lastStatusMessage
-                    )
-                }
-                reloadWorkspace()
-            })
-        } else {
+        val nextRev = dataRev.incrementAndGet()
+        invalidateExportPreview()
+        uiDispatcher(Runnable {
+            _state.update { cur ->
+                cur.copy(
+                    dataRevision = nextRev,
+                    selectedRoomId = if (selectedRoomIdOverride == KEEP_SENTINEL) cur.selectedRoomId else selectedRoomIdOverride,
+                    activePassId = if (activePassIdOverride == KEEP_SENTINEL) cur.activePassId else activePassIdOverride,
+                    exportPreview = null,
+                    lastStatusMessage = status ?: cur.lastStatusMessage
+                )
+            }
             reloadWorkspace()
-        }
+        })
     }
 
     /**
@@ -925,7 +1046,12 @@ class FieldLabController(
 
             uiDispatcher(Runnable {
                 if (readSeq.get() != readToken) return@Runnable
+                val validVisitIds = allVisits.mapTo(HashSet()) { it.visitId }
+                val validDiaryIds = diaryEntries.mapTo(HashSet()) { it.diaryId }
                 _state.update { cur ->
+                    val prunedVisits = cur.selectedExportVisitIds.filterTo(LinkedHashSet()) { it in validVisitIds }.toSet()
+                    val prunedDiaries = cur.selectedExportDiaryIds.filterTo(LinkedHashSet()) { it in validDiaryIds }.toSet()
+                    val selectionChanged = prunedVisits != cur.selectedExportVisitIds || prunedDiaries != cur.selectedExportDiaryIds
                     cur.copy(
                         dataRevision = rev,
                         rooms = rooms,
@@ -945,7 +1071,10 @@ class FieldLabController(
                         diaryPairs = diaryPairs,
                         vibrationObservations = vibObs,
                         evidenceCards = cards,
-                        nextPointRecommendation = rec
+                        nextPointRecommendation = rec,
+                        selectedExportVisitIds = prunedVisits,
+                        selectedExportDiaryIds = prunedDiaries,
+                        exportPreview = if (selectionChanged || cur.exportPreview?.dataRevision != rev) null else cur.exportPreview
                     )
                 }
             })
