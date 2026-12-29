@@ -85,6 +85,9 @@ class FieldLabActivity : ComponentActivity() {
     @Volatile
     private var inForeground = false
 
+    @Volatile
+    private var destroyed = false
+
     private var pendingImportRetainRaw = false
     private var pendingOpticalCameraId: String? = null
 
@@ -137,6 +140,20 @@ class FieldLabActivity : ComponentActivity() {
         wifiSource = WifiSource(connectivity, uiHandler)
         luxSource = LuxSource(sensors, worker)
 
+        val safeAnalysisExec: (Runnable) -> Unit = { task ->
+            if (!destroyed && !analysisExec.isShutdown) {
+                runCatching { analysisExec.execute(task) }
+            }
+        }
+        val safeIoExec: (Runnable) -> Unit = { task ->
+            if (!destroyed && !ioExec.isShutdown) {
+                runCatching { ioExec.execute(task) }
+            }
+        }
+        val safeUiPost: (Runnable) -> Unit = { task ->
+            if (!destroyed) uiHandler.post(task)
+        }
+
         val analyzer = NativeAnalyzer()
         val coordinator = CaptureCoordinator(
             capabilities = capReader,
@@ -144,9 +161,9 @@ class FieldLabActivity : ComponentActivity() {
             analyzer = analyzer,
             clock = AndroidMonotonicClock(),
             captureScheduler = HandlerScheduler(worker),
-            analysisExecutor = { analysisExec.execute(it) },
-            ioExecutor = { ioExec.execute(it) },
-            uiDispatcher = { uiHandler.post(it) },
+            analysisExecutor = safeAnalysisExec,
+            ioExecutor = safeIoExec,
+            uiDispatcher = safeUiPost,
             visitSaveSink = null,
             isForeground = { inForeground }
         )
@@ -156,12 +173,13 @@ class FieldLabActivity : ComponentActivity() {
             backend = Camera2OpticalBackend(this),
             canAcquireOptical = {
                 inForeground &&
+                    !destroyed &&
                     BuildConfig.CAMERA_CAPTURE_ENABLED &&
                     coordinator.snapshot().phase == dev.fieldlab.probe.session.CapturePhase.IDLE
             },
             analyzer = FieldLabController::nativeOpticalAnalyzer,
             onStateChanged = { snap ->
-                if (::controller.isInitialized) {
+                if (!destroyed && ::controller.isInitialized) {
                     controller.updateOpticalSnapshot(snap)
                 }
             }
@@ -174,8 +192,8 @@ class FieldLabActivity : ComponentActivity() {
             exchangeService = exchangeService,
             analyzer = analyzer,
             coordinator = coordinator,
-            ioExecutor = { ioExec.execute(it) },
-            uiDispatcher = { uiHandler.post(it) },
+            ioExecutor = safeIoExec,
+            uiDispatcher = safeUiPost,
             buildVersion = BuildConfig.VERSION_NAME,
             apiLevel = Build.VERSION.SDK_INT,
             buildFamily = "${Build.MANUFACTURER}-${Build.MODEL}",
@@ -184,10 +202,12 @@ class FieldLabActivity : ComponentActivity() {
             opticalController = opticalController
         )
 
-        ioExec.execute {
+        safeIoExec(Runnable {
             val lenses = CameraInventory.enumerate(this@FieldLabActivity)
-            uiHandler.post { controller.initializeStaticCapabilities(caps, lenses) }
-        }
+            safeUiPost(Runnable {
+                if (!destroyed) controller.initializeStaticCapabilities(caps, lenses)
+            })
+        })
 
         wifiSource.addListener { controller.updateWifiState(it) }
         luxSource.addObserver { controller.updateLuxState(it) }
@@ -555,6 +575,8 @@ class FieldLabActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        destroyed = true
+        uiHandler.removeCallbacksAndMessages(null)
         controller.cancelCapture("Activity destroyed.")
         controller.onOpticalPause()
         analysisExec.shutdown()
