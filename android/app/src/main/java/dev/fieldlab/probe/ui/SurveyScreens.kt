@@ -4,7 +4,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -31,6 +30,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,15 +47,23 @@ import androidx.compose.ui.unit.dp
 import dev.fieldlab.probe.capture.CapabilityInfo
 import dev.fieldlab.probe.capture.CapabilityStatus
 import dev.fieldlab.probe.capture.RetentionChoice
+import dev.fieldlab.probe.data.PassMapProjection
 import dev.fieldlab.probe.data.PointRecord
 import dev.fieldlab.probe.data.RawBinRecord
+import dev.fieldlab.probe.data.ReplayComparisonReport
 import dev.fieldlab.probe.data.RoomRecord
 import dev.fieldlab.probe.data.VisitRecord
+import dev.fieldlab.probe.evidence.AbaContrastSummary
 import dev.fieldlab.probe.evidence.ComparisonOutcome
 import dev.fieldlab.probe.evidence.MotionScreenResult
+import dev.fieldlab.probe.evidence.ReferenceScope
+import dev.fieldlab.probe.evidence.ReviewedVisitBundle
 import dev.fieldlab.probe.session.CapturePhase
 import dev.fieldlab.probe.session.CaptureSnapshot
 import dev.fieldlab.probe.session.MagGate
+import dev.fieldlab.probe.survey.PassRecord
+import dev.fieldlab.probe.survey.PassStatus
+import dev.fieldlab.probe.survey.RouteKind
 import java.util.Locale
 
 enum class AppScreen(val routeKey: String, val title: String) {
@@ -153,17 +161,30 @@ fun StartScreen(
     capabilities: List<CapabilityInfo>,
     nativeAvailable: Boolean,
     visitCount: Int,
+    activePass: PassRecord?,
+    interruptedNotice: String?,
     onRepeatPoint: () -> Unit,
     onSurveyRoom: () -> Unit,
     onQuickAba: () -> Unit,
+    onResumePass: (() -> Unit)?,
     onNavigate: (AppScreen) -> Unit
 ) {
     ScreenScaffold(
         title = "FieldLab",
         subtitle = "Offline room survey instrument. No account, server, or radiation/health claims."
     ) {
+        if (interruptedNotice != null) {
+            LabCard(title = "Previous capture interrupted") {
+                Text(interruptedNotice, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.tertiary)
+            }
+        }
         val magOk = nativeAvailable && capabilities.any { it.id == "mag_calibrated" && it.status == CapabilityStatus.AVAILABLE }
         LabCard(title = "Primary workflows") {
+            if (activePass != null && activePass.status == PassStatus.ACTIVE && onResumePass != null) {
+                Button(onClick = onResumePass, modifier = Modifier.fillMaxWidth()) {
+                    Text("Resume ${activePass.direction} pass (rev ${activePass.revision})")
+                }
+            }
             Button(
                 onClick = onRepeatPoint,
                 enabled = magOk,
@@ -258,44 +279,80 @@ fun SetupScreen(
     rooms: List<RoomRecord>,
     selectedRoom: RoomRecord?,
     points: List<PointRecord>,
+    selectedPointId: String?,
     selectedPointLabel: String,
-    routeMode: String,
-    onCreateRoom: (String, Boolean) -> Unit,
+    routeKind: RouteKind,
+    abaPointAId: String?,
+    abaPointBId: String?,
+    settleSeconds: Int,
+    activePassProjection: PassMapProjection?,
+    onCreateRoom: (alias: String, isGrid: Boolean, gridSize: Int) -> Unit,
+    onAddLandmark: (label: String, isRef: Boolean) -> Unit,
     onSelectRoom: (String) -> Unit,
-    onSelectPoint: (String) -> Unit,
-    onSelectRouteMode: (String) -> Unit,
-    onBeginCapture: (pose: String, marker: String, heightCm: String, retention: RetentionChoice, comfortRating: Int?, comfortNote: String) -> Unit,
+    onSelectPoint: (String?, String) -> Unit,
+    onSelectRouteKind: (RouteKind) -> Unit,
+    onSelectAbaPoints: (String?, String?) -> Unit,
+    onSelectSettleSeconds: (Int) -> Unit,
+    onStartPass: (RouteKind) -> Unit,
+    onBeginCapture: (
+        pose: String,
+        marker: String,
+        heightCm: String,
+        mounting: String,
+        surface: String,
+        retention: RetentionChoice,
+        comfortRating: Int?,
+        comfortWilling: Boolean?,
+        comfortNote: String
+    ) -> Unit,
     onBack: () -> Unit
 ) {
-    var newRoomAlias by remember { mutableStateOf("") }
-    var pose by remember { mutableStateOf("flat-face-up-portrait") }
-    var marker by remember { mutableStateOf("bottom-centre-usb-port") }
-    var heightCm by remember { mutableStateOf("75") }
-    var retainRaw by remember { mutableStateOf(false) }
-    var comfortChoice by remember { mutableStateOf<Int?>(null) } // Skip creates NO rating!
-    var comfortNote by remember { mutableStateOf("") }
+    var roomSearch by rememberSaveable { mutableStateOf("") }
+    var newRoomAlias by rememberSaveable { mutableStateOf("") }
+    var newLandmark by rememberSaveable { mutableStateOf("") }
+    var pose by rememberSaveable { mutableStateOf("flat-face-up-portrait") }
+    var marker by rememberSaveable { mutableStateOf("bottom-centre-usb-port") }
+    var heightCm by rememberSaveable { mutableStateOf("75") }
+    var mounting by rememberSaveable { mutableStateOf("resting-flat") }
+    var surface by rememberSaveable { mutableStateOf("table-or-tripod") }
+    var retainRaw by rememberSaveable { mutableStateOf(false) }
+    var comfortChoice by rememberSaveable { mutableStateOf<Int?>(null) }
+    var comfortWillingChoice by rememberSaveable { mutableStateOf<Boolean?>(null) }
+    var comfortNote by rememberSaveable { mutableStateOf("") }
+
+    val filteredRooms = remember(rooms, roomSearch) {
+        val q = roomSearch.trim().lowercase()
+        if (q.isEmpty()) rooms else rooms.filter { it.alias.lowercase().contains(q) || it.roomId.lowercase().contains(q) }
+    }
 
     ScreenScaffold(
         title = "Capture setup",
-        subtitle = "Rest the phone cleanly before starting. 2 s settle + 12 s quiet recording.",
+        subtitle = "Rest the phone cleanly before starting. $settleSeconds s settle + 12 s quiet recording.",
         onBack = onBack
     ) {
-        LabCard(title = "Room alias (local only)") {
-            if (rooms.isNotEmpty()) {
-                rooms.take(4).forEach { r ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onSelectRoom(r.roomId) }
-                            .padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = (if (r.roomId == selectedRoom?.roomId) "[x] " else "[ ] ") + "${r.alias} (rev ${r.currentGeometryRev})",
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = if (r.roomId == selectedRoom?.roomId) FontWeight.SemiBold else FontWeight.Normal
-                        )
-                    }
+        LabCard(title = "Room (${rooms.size} local)") {
+            if (rooms.size > 4) {
+                OutlinedTextField(
+                    value = roomSearch,
+                    onValueChange = { roomSearch = it },
+                    label = { Text("Search rooms by alias or ID") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            filteredRooms.forEach { r ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onSelectRoom(r.roomId) }
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = (if (r.roomId == selectedRoom?.roomId) "[x] " else "[ ] ") + "${r.alias} (rev ${r.currentGeometryRev}, ${if (r.isGrid) "grid" else "landmarks"})",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = if (r.roomId == selectedRoom?.roomId) FontWeight.SemiBold else FontWeight.Normal
+                    )
                 }
             }
             OutlinedTextField(
@@ -305,49 +362,147 @@ fun SetupScreen(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
-            OutlinedButton(
-                onClick = {
-                    val clean = newRoomAlias.trim()
-                    if (clean.isNotEmpty()) {
-                        onCreateRoom(clean, true)
-                        newRoomAlias = ""
-                    }
-                },
-                modifier = Modifier.fillMaxWidth()
-            ) { Text("Create 3 x 3 room") }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = {
+                        val clean = newRoomAlias.trim()
+                        if (clean.isNotEmpty()) { onCreateRoom(clean, true, 3); newRoomAlias = "" }
+                    },
+                    modifier = Modifier.weight(1f)
+                ) { Text("New 3x3 grid", maxLines = 1) }
+                OutlinedButton(
+                    onClick = {
+                        val clean = newRoomAlias.trim()
+                        if (clean.isNotEmpty()) { onCreateRoom(clean, false, 0); newRoomAlias = "" }
+                    },
+                    modifier = Modifier.weight(1f)
+                ) { Text("New landmarks", maxLines = 1) }
+            }
+            if (selectedRoom != null && !selectedRoom.isGrid) {
+                OutlinedTextField(
+                    value = newLandmark,
+                    onValueChange = { newLandmark = it },
+                    label = { Text("Add named landmark point") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedButton(
+                    onClick = {
+                        if (newLandmark.isNotBlank()) { onAddLandmark(newLandmark.trim(), points.isEmpty()); newLandmark = "" }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("Add landmark") }
+            }
         }
 
-        LabCard(title = "Point & pass mode") {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("single" to "Single", "forward" to "Forward 11", "reverse" to "Reverse 11", "aba" to "A-B-A").forEach { (k, lbl) ->
-                    val active = routeMode == k
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = if (active) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
-                        modifier = Modifier.clickable { onSelectRouteMode(k) }
-                    ) {
-                        Text(lbl, Modifier.padding(horizontal = 8.dp, vertical = 6.dp), style = MaterialTheme.typography.labelSmall)
-                    }
-                }
-            }
-            val labels = if (points.isNotEmpty()) points.map { it.label } else listOf("A1", "B1", "C1", "A2", "B2", "C2", "A3", "B3", "C3")
-            labels.chunked(3).forEach { row ->
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    row.forEach { lbl ->
-                        val sel = lbl == selectedPointLabel
-                        OutlinedButton(
-                            onClick = { onSelectPoint(lbl) },
-                            modifier = Modifier.weight(1f),
-                            border = BorderStroke(if (sel) 2.dp else 1.dp, if (sel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline)
+        LabCard(title = "Pass mode & stop") {
+            val modes = listOf(
+                RouteKind.SINGLE to "Single",
+                RouteKind.FORWARD to "Forward 11",
+                RouteKind.REVERSE to "Reverse 11",
+                RouteKind.QUICK_ABA to "A-B-A",
+                RouteKind.LANDMARKS to "Landmarks",
+                RouteKind.DENSE_5X5 to "Dense 5x5"
+            )
+            modes.chunked(3).forEach { row ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    row.forEach { (kind, lbl) ->
+                        val active = routeKind == kind
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (active) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier.weight(1f).clickable { onSelectRouteKind(kind) }
                         ) {
-                            Text(if (lbl == "B2") "B2*" else lbl)
+                            Text(lbl, Modifier.padding(horizontal = 6.dp, vertical = 6.dp), style = MaterialTheme.typography.labelSmall, maxLines = 1)
                         }
                     }
                 }
             }
+            if (routeKind != RouteKind.SINGLE) {
+                OutlinedButton(
+                    onClick = { onStartPass(routeKind) },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Create new ${routeKind.wireName} pass")
+                }
+            }
+            val nextStop = activePassProjection?.summary?.nextStop
+            if (nextStop != null) {
+                val lbl = points.firstOrNull { it.pointId == nextStop.pointId }?.label ?: nextStop.pointId
+                Text(
+                    "Active pass stop #${nextStop.ordinal}/${activePassProjection.summary.totalStops}: $lbl (${nextStop.role})",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+
+            if (routeKind == RouteKind.QUICK_ABA && points.size >= 2) {
+                Text("Choose distinct accessible points A and B:", style = MaterialTheme.typography.bodySmall)
+                val acc = points.filter { it.accessible }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Point A", style = MaterialTheme.typography.labelSmall)
+                        acc.take(4).forEach { p ->
+                            TextButton(onClick = { onSelectAbaPoints(p.pointId, abaPointBId) }) {
+                                Text((if (p.pointId == abaPointAId) "[A] " else "") + p.label)
+                            }
+                        }
+                    }
+                    Column(Modifier.weight(1f)) {
+                        Text("Point B", style = MaterialTheme.typography.labelSmall)
+                        acc.take(4).forEach { p ->
+                            TextButton(onClick = { onSelectAbaPoints(abaPointAId, p.pointId) }) {
+                                Text((if (p.pointId == abaPointBId) "[B] " else "") + p.label)
+                            }
+                        }
+                    }
+                }
+            } else {
+                val labels = if (points.isNotEmpty()) points.map { it.pointId to it.label }
+                else listOf("A1", "B1", "C1", "A2", "B2", "C2", "A3", "B3", "C3").map { null to it }
+                labels.chunked(3).forEach { row ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        row.forEach { (pid, lbl) ->
+                            val sel = (pid != null && pid == selectedPointId) || lbl == selectedPointLabel
+                            OutlinedButton(
+                                onClick = { onSelectPoint(pid, lbl) },
+                                modifier = Modifier.weight(1f),
+                                border = BorderStroke(if (sel) 2.dp else 1.dp, if (sel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline)
+                            ) {
+                                Text(if (lbl == "B2") "B2*" else lbl, maxLines = 1)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        LabCard(title = "Pose, mounting & settle timing") {
             OutlinedTextField(value = pose, onValueChange = { pose = it }, label = { Text("Pose convention") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(value = marker, onValueChange = { marker = it }, label = { Text("Handset reference marker") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(value = heightCm, onValueChange = { heightCm = it }, label = { Text("Height (cm, optional assumption)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = heightCm, onValueChange = { heightCm = it }, label = { Text("Height (cm, blank = unknown)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf("resting-flat", "tripod", "handheld").forEach { m ->
+                    val active = mounting == m
+                    OutlinedButton(
+                        onClick = { mounting = m },
+                        modifier = Modifier.weight(1f),
+                        border = BorderStroke(if (active) 2.dp else 1.dp, if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline)
+                    ) { Text(m.substringBefore("-"), maxLines = 1) }
+                }
+            }
+            OutlinedTextField(value = surface, onValueChange = { surface = it }, label = { Text("Surface") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            Text("Settle delay (recording remains fixed at 12 s):", style = MaterialTheme.typography.bodySmall)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(2, 5, 10).forEach { sec ->
+                    val sel = settleSeconds == sec
+                    OutlinedButton(
+                        onClick = { onSelectSettleSeconds(sec) },
+                        modifier = Modifier.weight(1f),
+                        border = BorderStroke(if (sel) 2.dp else 1.dp, if (sel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline)
+                    ) { Text("${sec}s", maxLines = 1) }
+                }
+            }
         }
 
         LabCard(title = "Optional comfort check (before readings)") {
@@ -363,6 +518,16 @@ fun SetupScreen(
                 }
             }
             if (comfortChoice != null) {
+                Text("Willing to repeat? (optional, unanswered stays distinct from yes):", style = MaterialTheme.typography.bodySmall)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(true to "Yes", false to "No", null to "Skip").forEach { (v, lbl) ->
+                        OutlinedButton(
+                            onClick = { comfortWillingChoice = v },
+                            modifier = Modifier.weight(1f),
+                            border = BorderStroke(if (comfortWillingChoice == v) 2.dp else 1.dp, if (comfortWillingChoice == v) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.outline)
+                        ) { Text(lbl, maxLines = 1) }
+                    }
+                }
                 OutlinedTextField(value = comfortNote, onValueChange = { comfortNote = it }, label = { Text("Optional private note") }, modifier = Modifier.fillMaxWidth())
             }
         }
@@ -385,12 +550,15 @@ fun SetupScreen(
         Button(
             onClick = {
                 onBeginCapture(
-                    pose.trim().ifEmpty { "flat-face-up-portrait" },
-                    marker.trim().ifEmpty { "bottom-centre-usb-port" },
-                    heightCm.trim(),
+                    pose,
+                    marker,
+                    heightCm,
+                    mounting,
+                    surface,
                     if (retainRaw) RetentionChoice.RAW_OPT_IN_24H else RetentionChoice.SUMMARY_ONLY,
                     comfortChoice,
-                    comfortNote.trim()
+                    comfortWillingChoice,
+                    comfortNote
                 )
             },
             modifier = Modifier.fillMaxWidth()
@@ -426,10 +594,13 @@ fun CaptureScreen(
             Spacer(Modifier.height(4.dp))
             LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth().height(8.dp))
             Text(
-                text = "Samples: ${snapshot.sampleCount} · IMU: ${snapshot.imuCount} · Dropped: ${snapshot.droppedCount}",
+                text = "Elapsed: ${snapshot.elapsedInPhaseMs} ms . Samples: ${snapshot.sampleCount} . IMU: ${snapshot.imuCount} . Dropped: ${snapshot.droppedCount}",
                 fontFamily = FontFamily.Monospace,
                 style = MaterialTheme.typography.bodySmall
             )
+            if (snapshot.backwardReceiptCount > 0) {
+                Text("Clock diagnostic: ${snapshot.backwardReceiptCount} backward receipt timestamps ignored for throttle.", style = MaterialTheme.typography.bodySmall)
+            }
             if (active) {
                 OutlinedButton(onClick = onCancel, modifier = Modifier.fillMaxWidth()) {
                     Text("Stop & cancel")
@@ -448,60 +619,76 @@ fun ReviewScreen(
     pointLabel: String,
     snapshot: CaptureSnapshot,
     motion: MotionScreenResult?,
+    bundle: ReviewedVisitBundle?,
     onSave: () -> Unit,
     onRetake: () -> Unit,
     onDiscard: () -> Unit
 ) {
     val res = snapshot.analysisResult
+    val saving = snapshot.phase == CapturePhase.SAVING
     ScreenScaffold(
         title = "Review point $pointLabel",
-        subtitle = "Inspect quality, origin, and timing before saving."
+        subtitle = "Inspect qualification, origin, and timing before saving."
     ) {
         if (res == null) {
             LabCard(title = "Capture failed") {
                 Text(snapshot.message, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.tertiary)
                 Text("Corrective action: rest phone firmly, avoid moving it during the 12 s window, then retake.", style = MaterialTheme.typography.bodySmall)
-                Button(onClick = onRetake, modifier = Modifier.fillMaxWidth()) { Text("Retake") }
-                OutlinedButton(onClick = onDiscard, modifier = Modifier.fillMaxWidth()) { Text("Discard") }
+                Button(onClick = onRetake, enabled = !saving, modifier = Modifier.fillMaxWidth()) { Text("Retake") }
+                OutlinedButton(onClick = onDiscard, enabled = !saving, modifier = Modifier.fillMaxWidth()) { Text("Discard") }
             }
             return@ScreenScaffold
         }
 
-        LabCard(title = "Magnetic reading") {
-            val totalStr = res.totalMedianUt?.let { "%.3f uT".format(Locale.US, it) } ?: "unavailable"
+        val totalCh = bundle?.totalChannel
+        val fitCh = bundle?.fitChannel
+        val vibCh = bundle?.vibrationDecision
+
+        LabCard(title = "Magnetic reading (${bundle?.visitDecision ?: "review"})") {
+            val totalStr = totalCh?.value?.let { "%.3f %s".format(Locale.US, it, totalCh.unit) }
+                ?: res.totalMedianUt?.let { "%.3f uT (diagnostic)".format(Locale.US, it) }
+                ?: "unavailable"
             Text(
                 text = totalStr,
                 style = MaterialTheme.typography.headlineMedium,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold
             )
-            Text("State: DERIVED · Origin: DIAGNOSTIC_ONLY · Unit: uT", style = MaterialTheme.typography.bodySmall)
+            Text(
+                "Qualification: ${totalCh?.qualification?.name ?: "DIAGNOSTIC_ONLY"} . State: ${totalCh?.fieldState?.name ?: "DERIVED"} . Origin: ${totalCh?.origin?.name ?: "DIAGNOSTIC_ONLY"}",
+                style = MaterialTheme.typography.bodySmall
+            )
+            if (totalCh != null && totalCh.reasons.isNotEmpty()) {
+                Text("Policy notes: ${totalCh.reasons.joinToString(", ")}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.tertiary)
+            }
             if (res.totalQ10Ut != null && res.totalQ90Ut != null && res.totalMadUt != null) {
                 Text(
-                    "Spread Q10 ${"%.3f".format(Locale.US, res.totalQ10Ut)} .. Q90 ${"%.3f".format(Locale.US, res.totalQ90Ut)} uT · MAD ${"%.3f".format(Locale.US, res.totalMadUt)}",
+                    "Spread Q10 ${"%.3f".format(Locale.US, res.totalQ10Ut)} .. Q90 ${"%.3f".format(Locale.US, res.totalQ90Ut)} uT . MAD ${"%.3f".format(Locale.US, res.totalMadUt)}",
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontFamily.Monospace
                 )
             }
             Text(
-                "Count: ${res.eventCount} · Rate: ${"%.1f".format(Locale.US, res.rateHz)}/s · P99 jitter: ${"%.1f".format(Locale.US, res.jitterP99 * 100)}% · Max gap: ${"%.2f".format(Locale.US, res.maxGapRatio)}x",
+                "Count: ${res.eventCount} . Rate: ${"%.1f".format(Locale.US, res.rateHz)}/s . P99 jitter: ${"%.1f".format(Locale.US, res.jitterP99 * 100)}% . Max gap: ${"%.2f".format(Locale.US, res.maxGapRatio)}x",
                 style = MaterialTheme.typography.bodySmall,
                 fontFamily = FontFamily.Monospace
             )
-            val fitLine = if (res.gate == MagGate.OK && res.fit50HzUt != null) {
-                "50 Hz fit (exploratory, aliases possible): ${"%.4f".format(Locale.US, res.fit50HzUt)} uT RMS"
+            val fitLine = if (fitCh?.value != null && res.gate == MagGate.OK) {
+                "50 Hz fit (exploratory, aliases possible): ${"%.4f".format(Locale.US, fitCh.value)} uT RMS"
             } else {
-                "50 Hz fit withheld: ${res.gate.displayReason} (null, not zero)"
+                "50 Hz fit withheld: ${fitCh?.primaryReason ?: res.gate.displayReason} (null, not zero)"
             }
             Text(fitLine, style = MaterialTheme.typography.bodyMedium)
+            if (vibCh != null) {
+                val vibLine = vibCh.value?.let { "Stationary vibration residual: ${"%.4f".format(Locale.US, it)} m/s^2" }
+                    ?: "Stationary vibration withheld: ${vibCh.primaryReason}"
+                Text(vibLine, style = MaterialTheme.typography.bodySmall)
+            }
         }
 
         if (motion != null) {
             LabCard(title = "Motion check (${motion.policyRevision})") {
-                Text(
-                    text = "Status: ${motion.overallStatus.name.lowercase().replace('_', ' ')}",
-                    style = MaterialTheme.typography.bodyMedium
-                )
+                Text("Status: ${motion.overallStatus.name.lowercase().replace('_', ' ')}", style = MaterialTheme.typography.bodyMedium)
                 if (!motion.policyValidated) {
                     Text(
                         "Policy is not yet validated on CE4 controls; automatic stable-change claims are withheld.",
@@ -517,7 +704,7 @@ fun ReviewScreen(
 
         if (snapshot.saveError != null) {
             LabCard(title = "Save failed (data retained)") {
-                Text("Error: ${snapshot.saveError}. You can retry saving without recapturing.", color = MaterialTheme.colorScheme.tertiary)
+                Text("Error: ${snapshot.saveError}. Retry uses the exact same attempt ID without duplicating.", color = MaterialTheme.colorScheme.tertiary)
             }
         }
 
@@ -526,11 +713,18 @@ fun ReviewScreen(
             enabled = snapshot.phase == CapturePhase.REVIEW,
             modifier = Modifier.fillMaxWidth()
         ) {
-            Text(if (snapshot.saveError != null) "Retry save" else "Save visit")
+            Text(
+                when {
+                    saving -> "Saving visit..."
+                    snapshot.saveError != null -> "Retry save"
+                    bundle?.visitDecision == "rejected" -> "Save rejected attempt (diagnostic)"
+                    else -> "Save visit"
+                }
+            )
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = onRetake, modifier = Modifier.weight(1f)) { Text("Retake") }
-            OutlinedButton(onClick = onDiscard, modifier = Modifier.weight(1f)) { Text("Discard") }
+            OutlinedButton(onClick = onRetake, enabled = !saving, modifier = Modifier.weight(1f)) { Text("Retake") }
+            OutlinedButton(onClick = onDiscard, enabled = !saving, modifier = Modifier.weight(1f)) { Text("Discard") }
         }
     }
 }
@@ -538,10 +732,17 @@ fun ReviewScreen(
 @Composable
 fun CompareScreen(
     currentVisit: VisitRecord?,
+    visitUnavailable: Boolean,
     pointLabel: String,
     comparison: ComparisonOutcome?,
+    referenceScope: ReferenceScope,
+    abaSummary: AbaContrastSummary?,
     bins: List<RawBinRecord>,
+    replayReport: ReplayComparisonReport?,
+    onChangeReferenceScope: (ReferenceScope) -> Unit,
+    onReplayRaw: () -> Unit,
     onRepeatPoint: () -> Unit,
+    onOpenHistory: () -> Unit,
     onBack: () -> Unit
 ) {
     ScreenScaffold(
@@ -549,6 +750,13 @@ fun CompareScreen(
         subtitle = "Raw delta shown separately from reference movement. Gaps are never filled.",
         onBack = onBack
     ) {
+        if (visitUnavailable) {
+            LabCard(title = "This visit is unavailable") {
+                Text("The selected visit was deleted or is no longer present. FieldLab does not substitute another visit silently.")
+                Button(onClick = onOpenHistory, modifier = Modifier.fillMaxWidth()) { Text("Open History") }
+            }
+            return@ScreenScaffold
+        }
         if (currentVisit == null || comparison == null) {
             LabCard(title = "No comparison yet") {
                 Text("Save at least two visits at the same point under matched pose to compare them.")
@@ -557,7 +765,20 @@ fun CompareScreen(
             return@ScreenScaffold
         }
 
-        LabCard(title = if (comparison.matched) "Matched comparison" else "Side-by-side (unmatched)") {
+        if (abaSummary != null) {
+            LabCard(title = "Quick A-B-A contrast (${abaSummary.labelA} / ${abaSummary.labelB} / ${abaSummary.labelA})") {
+                Text(
+                    "${abaSummary.labelB} minus first ${abaSummary.labelA}: %+.3f %s".format(Locale.US, abaSummary.bMinusFirstA, abaSummary.unit),
+                    fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold
+                )
+                Text(
+                    "Last ${abaSummary.labelA} minus first ${abaSummary.labelA}: %+.3f %s".format(Locale.US, abaSummary.lastAMinusFirstA, abaSummary.unit),
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+        }
+
+        LabCard(title = if (comparison.matched) (if (comparison.descriptiveOnly) "Descriptive comparison (unvalidated)" else "Matched comparison") else "Side-by-side (unmatched)") {
             if (comparison.matched && comparison.rawDelta != null) {
                 Text(
                     text = "%+.3f %s".format(Locale.US, comparison.rawDelta, comparison.unit),
@@ -566,7 +787,7 @@ fun CompareScreen(
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    "Current: ${"%.3f".format(Locale.US, comparison.currentValue)} · Baseline median (${comparison.matchedBaselineCount}): ${"%.3f".format(Locale.US, comparison.baselineMedian)} ${comparison.unit}",
+                    "Current: ${"%.3f".format(Locale.US, comparison.currentValue)} . Baseline median (${comparison.matchedBaselineCount}): ${"%.3f".format(Locale.US, comparison.baselineMedian)} ${comparison.unit}",
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontFamily.Monospace
                 )
@@ -591,10 +812,19 @@ fun CompareScreen(
             Text(comparison.attributionNote, style = MaterialTheme.typography.bodySmall)
         }
 
-        LabCard(title = "Reference trajectory") {
+        LabCard(title = "Reference trajectory (${comparison.reference.status.name.lowercase()})") {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(ReferenceScope.AS_OF_CUTOFF to "As-of cutoff", ReferenceScope.RETROSPECTIVE_COMPLETE_PASS to "Retrospective pass").forEach { (sc, lbl) ->
+                    OutlinedButton(
+                        onClick = { onChangeReferenceScope(sc) },
+                        modifier = Modifier.weight(1f),
+                        border = BorderStroke(if (referenceScope == sc) 2.dp else 1.dp, if (referenceScope == sc) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline)
+                    ) { Text(lbl, maxLines = 1) }
+                }
+            }
             Text(comparison.reference.note, style = MaterialTheme.typography.bodyMedium)
             Text(
-                "Count: ${comparison.reference.count} · Start: ${comparison.reference.startValue?.let { "%.3f".format(Locale.US, it) } ?: "-"} · Mid: ${comparison.reference.midValue?.let { "%.3f".format(Locale.US, it) } ?: "-"} · End: ${comparison.reference.endValue?.let { "%.3f".format(Locale.US, it) } ?: "-"}",
+                "Count: ${comparison.reference.count} . Start: ${comparison.reference.startValue?.let { "%.3f".format(Locale.US, it) } ?: "-"} . Mid: ${comparison.reference.midValue?.let { "%.3f".format(Locale.US, it) } ?: "-"} . End: ${comparison.reference.endValue?.let { "%.3f".format(Locale.US, it) } ?: "-"}",
                 style = MaterialTheme.typography.bodySmall,
                 fontFamily = FontFamily.Monospace
             )
@@ -622,7 +852,7 @@ fun CompareScreen(
                     for (i in 0..maxIdx) {
                         val b = byIdx[i]
                         if (b == null) {
-                            prev = null // visible gap!
+                            prev = null
                             continue
                         }
                         val x = (i.toFloat() / maxIdx.toFloat()) * (size.width - 16f) + 8f
@@ -633,117 +863,178 @@ fun CompareScreen(
                         prev = pt
                     }
                 }
-                Text("Range: ${"%.3f".format(Locale.US, minV)} to ${"%.3f".format(Locale.US, maxV)} uT · Occupied bins: ${bins.size}", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+                Text("Range: ${"%.3f".format(Locale.US, minV)} to ${"%.3f".format(Locale.US, maxV)} uT . Occupied bins: ${bins.size}", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
             }
         }
-        Button(onClick = onRepeatPoint, modifier = Modifier.fillMaxWidth()) { Text("Repeat $pointLabel") }
+
+        LabCard(title = "Destination raw replay") {
+            OutlinedButton(onClick = onReplayRaw, modifier = Modifier.fillMaxWidth()) {
+                Text("Replay verified local raw chunk")
+            }
+            if (replayReport != null) {
+                val msg = if (replayReport.ok) {
+                    "Replayed ${replayReport.replayedEventCount} samples (gate=${replayReport.replayedGate}): total diff=${"%.6f".format(Locale.US, replayReport.totalDiffUt ?: 0.0)} uT. ${replayReport.motionNote}"
+                } else {
+                    "Replay unavailable: ${replayReport.error}"
+                }
+                Text(msg, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+            }
+        }
+
+        Button(onClick = onRepeatPoint, modifier = Modifier.fillMaxWidth()) { Text("Repeat $pointLabel (original room & point ID)") }
     }
 }
-
-data class MapCellUi(
-    val label: String,
-    val x: Int,
-    val y: Int,
-    val isReference: Boolean,
-    val accessible: Boolean,
-    val valueUt: Double?,
-    val visitCount: Int,
-    val rejectedOnly: Boolean
-)
 
 @Composable
 fun SurveyMapScreen(
     roomAlias: String,
-    cells: List<MapCellUi>,
-    routeMode: String,
-    nextRouteLabel: String?,
-    onTapCell: (String) -> Unit,
-    onMarkInaccessible: (String) -> Unit,
-    onSwitchRoute: (String) -> Unit,
+    passes: List<PassRecord>,
+    projection: PassMapProjection?,
+    lockedScale: LockedMapScale?,
+    onSelectPass: (String) -> Unit,
+    onStartPass: (RouteKind) -> Unit,
+    onEndPassPartial: () -> Unit,
+    onToggleLockScale: (Boolean) -> Unit,
+    onTapCell: (String?, String) -> Unit,
+    onMarkStopBlocked: (stopId: String, pointId: String) -> Unit,
     onBack: () -> Unit
 ) {
-    var tableView by remember { mutableStateOf(false) }
-    var lockScale by remember { mutableStateOf(true) }
-    val measuredVals = cells.mapNotNull { it.valueUt }
-    val lo = if (lockScale) (measuredVals.minOrNull() ?: 0.0) else 0.0
-    val hi = if (lockScale) (measuredVals.maxOrNull()?.takeIf { it > lo } ?: (lo + 1.0)) else maxOf(100.0, measuredVals.maxOrNull() ?: 100.0)
+    var tableView by rememberSaveable { mutableStateOf(false) }
+    val cells = projection?.cells.orEmpty()
+    val summary = projection?.summary
+    val nextStop = summary?.nextStop
+    val nextLabel = nextStop?.let { st -> cells.firstOrNull { it.pointId == st.pointId }?.label }
+
+    val activeVals = cells.mapNotNull { it.qualifiedValueUt ?: it.diagnosticValueUt }
+    val lo = lockedScale?.minVal ?: (activeVals.minOrNull() ?: 0.0)
+    val hi = lockedScale?.maxVal ?: (activeVals.maxOrNull()?.takeIf { it > lo } ?: (lo + 1.0))
 
     ScreenScaffold(
         title = "Room survey: $roomAlias",
-        subtitle = "Measured cells only (uT). No gradient through gaps. Reconstruction overlay disabled (P09).",
+        subtitle = "Single-pass measured cells only (uT). No gradient through gaps. Reconstruction overlay disabled (P09).",
         onBack = onBack
     ) {
-        LabCard(title = "Route & view") {
+        LabCard(title = "Pass selection & progress") {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("forward" to "Forward 11", "reverse" to "Reverse 11").forEach { (k, lbl) ->
-                    OutlinedButton(
-                        onClick = { onSwitchRoute(k) },
-                        modifier = Modifier.weight(1f),
-                        border = BorderStroke(if (routeMode == k) 2.dp else 1.dp, if (routeMode == k) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline)
-                    ) { Text(lbl) }
+                OutlinedButton(onClick = { onStartPass(RouteKind.FORWARD) }, modifier = Modifier.weight(1f)) {
+                    Text("New Forward 11", maxLines = 1)
+                }
+                OutlinedButton(onClick = { onStartPass(RouteKind.REVERSE) }, modifier = Modifier.weight(1f)) {
+                    Text("New Reverse 11", maxLines = 1)
                 }
             }
-            if (nextRouteLabel != null) {
-                Text("Next recommended stop: $nextRouteLabel", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+            if (passes.isNotEmpty()) {
+                passes.forEach { p ->
+                    val active = p.passId == summary?.pass?.passId
+                    Row(
+                        modifier = Modifier.fillMaxWidth().clickable { onSelectPass(p.passId) }.padding(vertical = 3.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            (if (active) "[x] " else "[ ] ") + "${p.direction} (${p.status.wireName}, rev ${p.revision})",
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        Text(p.passId.take(10), fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
+            if (summary != null) {
+                Text(
+                    "Stops: ${summary.completedStops}/${summary.totalStops} (qualified=${summary.qualifiedStops}, diag=${summary.diagnosticStops}, blocked=${summary.blockedStops}, rejected=${summary.rejectedOnlyStops}, attempts=${summary.totalAttempts})",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace
+                )
+                Text("Reference control status: ${summary.referenceControlStatus.name.lowercase().replace('_', ' ')}", style = MaterialTheme.typography.bodySmall)
+                if (nextStop != null && nextLabel != null) {
+                    Text("Next required stop #${nextStop.ordinal}: $nextLabel (${nextStop.role})", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                    OutlinedButton(
+                        onClick = { onMarkStopBlocked(nextStop.stopId, nextStop.pointId) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Mark stop #${nextStop.ordinal} ($nextLabel) blocked")
+                    }
+                }
+                if (summary.pass.status == PassStatus.ACTIVE) {
+                    TextButton(onClick = onEndPassPartial) { Text("End pass partial") }
+                }
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Row(
-                    modifier = Modifier.clickable { tableView = !tableView }.padding(end = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+                Row(modifier = Modifier.clickable { tableView = !tableView }.padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(checked = tableView, onCheckedChange = { tableView = it })
                     Text("Table view", style = MaterialTheme.typography.bodySmall)
                 }
-                Row(
-                    modifier = Modifier.clickable { lockScale = !lockScale },
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Checkbox(checked = lockScale, onCheckedChange = { lockScale = it })
-                    Text("Lock scale", style = MaterialTheme.typography.bodySmall)
+                Row(modifier = Modifier.clickable { onToggleLockScale(lockedScale == null) }, verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = lockedScale != null, onCheckedChange = { onToggleLockScale(it) })
+                    Text(if (lockedScale != null) "Scale locked" else "Lock scale", style = MaterialTheme.typography.bodySmall)
                 }
             }
         }
 
-        if (tableView) {
+        if (projection != null && projection.referenceStops.isNotEmpty()) {
+            LabCard(title = "Reference stops (start / mid / end)") {
+                projection.referenceStops.forEach { rs ->
+                    val valTxt = rs.valueUt?.let { "%.3f uT (%s)".format(Locale.US, it, rs.qualification?.name?.lowercase() ?: "?") } ?: rs.state.wireName
+                    Text("#${rs.ordinal} ${rs.role}: $valTxt", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        }
+
+        if (tableView || cells.none { it.x != null && it.y != null }) {
             LabCard(title = "Accessible data table (uT)") {
-                cells.sortedWith(compareBy({ it.y }, { it.x })).forEach { c ->
-                    val status = when {
-                        !c.accessible -> "inaccessible"
-                        c.valueUt != null -> "%.3f uT (n=%d)".format(Locale.US, c.valueUt, c.visitCount)
-                        c.rejectedOnly -> "rejected (retake)"
-                        else -> "missing"
+                if (cells.isEmpty()) {
+                    val defaults = listOf("A1", "B1", "C1", "A2", "B2", "C2", "A3", "B3", "C3")
+                    defaults.forEach { lbl ->
+                        Row(Modifier.fillMaxWidth().clickable { onTapCell(null, lbl) }.padding(vertical = 4.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text(if (lbl == "B2") "B2 (ref)" else lbl, fontWeight = FontWeight.Medium)
+                            Text("missing", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                        }
                     }
-                    Row(
-                        Modifier.fillMaxWidth().clickable { onTapCell(c.label) }.padding(vertical = 4.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text("${c.label}${if (c.isReference) " (ref)" else ""}", fontWeight = FontWeight.Medium)
-                        Text(status, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                } else {
+                    cells.sortedWith(compareBy({ it.y ?: 99 }, { it.x ?: 99 }, { it.label })).forEach { c ->
+                        val status = when {
+                            !c.accessible -> "blocked"
+                            c.qualifiedValueUt != null -> "%.3f uT qualified (n=%d)".format(Locale.US, c.qualifiedValueUt, c.qualifiedCount)
+                            c.diagnosticValueUt != null -> "%.3f uT diagnostic (n=%d)".format(Locale.US, c.diagnosticValueUt, c.diagnosticCount)
+                            c.rejectedOnly -> "rejected (retake)"
+                            else -> "missing"
+                        }
+                        Row(
+                            Modifier.fillMaxWidth().clickable { onTapCell(c.pointId, c.label) }.padding(vertical = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("${c.label}${if (c.isReference) " (ref)" else ""}", fontWeight = FontWeight.Medium)
+                            Text(status, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                        }
                     }
                 }
             }
         } else {
-            LabCard(title = "3 x 3 measured grid (${"%.1f".format(Locale.US, lo)} to ${"%.1f".format(Locale.US, hi)} uT)") {
-                for (row in 0..2) {
+            val gridDim = ((cells.mapNotNull { it.x }.maxOrNull() ?: 2) + 1).coerceIn(3, 5)
+            LabCard(title = "$gridDim x $gridDim measured grid (${"%.1f".format(Locale.US, lo)} to ${"%.1f".format(Locale.US, hi)} uT${if (lockedScale != null) " LOCKED" else ""})") {
+                for (row in 0 until gridDim) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        for (col in 0..2) {
+                        for (col in 0 until gridDim) {
                             val cell = cells.firstOrNull { it.x == col && it.y == row }
-                            val label = cell?.label ?: "${listOf("A", "B", "C")[col]}${row + 1}"
+                            val label = cell?.label ?: "${('A'.code + col).toChar()}${row + 1}"
+                            val shownVal = cell?.qualifiedValueUt ?: cell?.diagnosticValueUt
+                            val outOfScale = lockedScale != null && shownVal != null && (shownVal < lockedScale.minVal || shownVal > lockedScale.maxVal)
                             val markerColor = if (cell?.isReference == true) LabPalette.BrassReference else LabPalette.TealMeasured
                             val stateDesc = when {
-                                cell == null || (cell.accessible && cell.valueUt == null && !cell.rejectedOnly) -> "missing"
+                                cell == null || (cell.accessible && shownVal == null && !cell.rejectedOnly) -> "missing"
                                 !cell.accessible -> "inaccessible"
                                 cell.rejectedOnly -> "rejected, retake needed"
-                                else -> "measured ${"%.3f".format(Locale.US, cell.valueUt)} microtesla"
+                                cell.qualifiedValueUt != null -> "qualified ${"%.3f".format(Locale.US, cell.qualifiedValueUt)} microtesla"
+                                else -> "diagnostic ${"%.3f".format(Locale.US, cell.diagnosticValueUt)} microtesla"
                             }
                             Surface(
                                 shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(if (label == nextRouteLabel) 2.5.dp else 1.dp, if (label == nextRouteLabel) LabPalette.BrassReference else MaterialTheme.colorScheme.outline),
+                                border = BorderStroke(if (label == nextLabel) 2.5.dp else 1.dp, if (label == nextLabel) LabPalette.BrassReference else MaterialTheme.colorScheme.outline),
                                 color = MaterialTheme.colorScheme.surfaceVariant,
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(92.dp)
-                                    .clickable { onTapCell(label) }
+                                    .clickable { onTapCell(cell?.pointId, label) }
                                     .semantics { contentDescription = "Cell $label, $stateDesc" }
                             ) {
                                 Column(
@@ -751,18 +1042,16 @@ fun SurveyMapScreen(
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                     verticalArrangement = Arrangement.SpaceBetween
                                 ) {
-                                    Text(if (cell?.isReference == true) "$label*" else label, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
-                                    Canvas(Modifier.size(26.dp)) {
+                                    Text(if (cell?.isReference == true || label == "B2") "$label*" else label, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                                    Canvas(Modifier.size(24.dp)) {
                                         val r = size.minDimension * 0.4f
                                         val ctr = Offset(size.width / 2f, size.height / 2f)
                                         when {
                                             cell != null && !cell.accessible -> {
-                                                // Crossed X for inaccessible
                                                 drawLine(LabPalette.ClayRetake, Offset(ctr.x - r, ctr.y - r), Offset(ctr.x + r, ctr.y + r), 4f)
                                                 drawLine(LabPalette.ClayRetake, Offset(ctr.x + r, ctr.y - r), Offset(ctr.x - r, ctr.y + r), 4f)
                                             }
                                             cell?.rejectedOnly == true -> {
-                                                // Triangle for retake/rejected
                                                 val p = Path().apply {
                                                     moveTo(ctr.x, ctr.y - r)
                                                     lineTo(ctr.x + r, ctr.y + r)
@@ -771,12 +1060,14 @@ fun SurveyMapScreen(
                                                 }
                                                 drawPath(p, LabPalette.ClayRetake, style = Stroke(3.5f))
                                             }
-                                            cell?.valueUt != null -> {
-                                                // Solid circle = measured
+                                            cell?.qualifiedValueUt != null -> {
                                                 drawCircle(markerColor, radius = r, center = ctr)
                                             }
+                                            cell?.diagnosticValueUt != null -> {
+                                                drawCircle(markerColor, radius = r, center = ctr, style = Stroke(3.5f))
+                                                drawCircle(markerColor, radius = r * 0.4f, center = ctr)
+                                            }
                                             else -> {
-                                                // Empty outline = missing
                                                 drawCircle(Color.Gray, radius = r, center = ctr, style = Stroke(3f))
                                             }
                                         }
@@ -784,7 +1075,7 @@ fun SurveyMapScreen(
                                     Text(
                                         text = when {
                                             cell != null && !cell.accessible -> "blocked"
-                                            cell?.valueUt != null -> "%.2f".format(Locale.US, cell.valueUt) // genuine 0.00 shown normally
+                                            shownVal != null -> "${"%.2f".format(Locale.US, shownVal)}${if (outOfScale) "!" else ""}"
                                             cell?.rejectedOnly == true -> "retake"
                                             else -> "empty"
                                         },
@@ -796,17 +1087,7 @@ fun SurveyMapScreen(
                         }
                     }
                 }
-                Text("Solid circle: measured · Empty ring: missing · X: inaccessible · Triangle: rejected (* reference)", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        }
-        if (nextRouteLabel != null) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = { onTapCell(nextRouteLabel) }, modifier = Modifier.weight(1f)) {
-                    Text("Measure $nextRouteLabel")
-                }
-                OutlinedButton(onClick = { onMarkInaccessible(nextRouteLabel) }, modifier = Modifier.weight(1f)) {
-                    Text("Mark blocked")
-                }
+                Text("Solid: qualified . Bullseye: diagnostic . Ring: missing . X: blocked . Triangle: rejected (* ref, ! outside locked scale)", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
     }

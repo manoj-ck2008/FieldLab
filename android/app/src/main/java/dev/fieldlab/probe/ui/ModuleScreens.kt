@@ -18,6 +18,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -28,16 +29,24 @@ import dev.fieldlab.probe.capture.AudioSummaryEngine
 import dev.fieldlab.probe.capture.CameraLensInventory
 import dev.fieldlab.probe.capture.LuxReading
 import dev.fieldlab.probe.capture.WifiLiveState
+import dev.fieldlab.probe.data.ChannelObservationRecord
 import dev.fieldlab.probe.data.DiaryEntry
+import dev.fieldlab.probe.data.DiaryPairRecord
+import dev.fieldlab.probe.data.ExportPlanPreview
 import dev.fieldlab.probe.data.RoomRecord
 import dev.fieldlab.probe.data.VisitRecord
 import dev.fieldlab.probe.evidence.EvidenceCard
 import dev.fieldlab.probe.evidence.NextPointRecommendation
+import dev.fieldlab.probe.evidence.WifiLegRole
 import java.util.Locale
 
 @Composable
 fun WifiScreen(
     wifiState: WifiLiveState,
+    statusMessage: String?,
+    onStartLeg: (WifiLegRole) -> Unit,
+    onFinishLeg: () -> Unit,
+    onResetLegs: () -> Unit,
     onBack: () -> Unit
 ) {
     ScreenScaffold(
@@ -49,7 +58,10 @@ fun WifiScreen(
             Text(wifiState.statusText, style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Monospace)
             val obs = wifiState.latest
             if (obs != null) {
-                Text("Measurement age known: ${obs.measurementAgeKnown}", style = MaterialTheme.typography.bodySmall)
+                Text(
+                    "Receipt age: ${wifiState.receiptAgeMs?.let { "$it ms" } ?: "unknown"} . Measurement age known: ${obs.measurementAgeKnown}",
+                    style = MaterialTheme.typography.bodySmall
+                )
                 if (!obs.measurementAgeKnown) {
                     Text(
                         "Trend classification withheld: Android callback receipt time does not prove a fresh radio measurement.",
@@ -57,6 +69,20 @@ fun WifiScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
+            }
+        }
+        LabCard(title = "Three-leg comparison (Reference -> Candidate -> Return)") {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedButton(onClick = { onStartLeg(WifiLegRole.REFERENCE) }, modifier = Modifier.weight(1f)) { Text("Ref", maxLines = 1) }
+                OutlinedButton(onClick = { onStartLeg(WifiLegRole.CANDIDATE) }, modifier = Modifier.weight(1f)) { Text("Cand", maxLines = 1) }
+                OutlinedButton(onClick = { onStartLeg(WifiLegRole.RETURN) }, modifier = Modifier.weight(1f)) { Text("Return", maxLines = 1) }
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = onFinishLeg, modifier = Modifier.weight(1f)) { Text("Evaluate legs", maxLines = 1) }
+                OutlinedButton(onClick = onResetLegs, modifier = Modifier.weight(1f)) { Text("Reset", maxLines = 1) }
+            }
+            if (!statusMessage.isNullOrBlank()) {
+                Text(statusMessage, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
             }
         }
         LabCard(title = "Interpretation boundaries") {
@@ -68,6 +94,7 @@ fun WifiScreen(
 @Composable
 fun ContextScreen(
     lux: LuxReading,
+    vibrations: List<ChannelObservationRecord>,
     onBack: () -> Unit
 ) {
     ScreenScaffold(
@@ -82,15 +109,24 @@ fun ContextScreen(
                 val valStr = lux.lux?.let { "%.1f lx".format(Locale.US, it) } ?: "awaiting event"
                 Text(valStr, style = MaterialTheme.typography.headlineSmall, fontFamily = FontFamily.Monospace)
                 Text(
-                    "Reporting mode: ${lux.reportingMode ?: "?"} · Range: ${lux.maxRange ?: "?"} lx · Age: ${lux.receiptAgeMs?.let { "$it ms" } ?: "none"} · Saturated: ${lux.saturated}",
+                    "Reporting mode: ${lux.reportingMode ?: "?"} . Range: ${lux.maxRange ?: "?"} lx . Age: ${lux.receiptAgeMs?.let { "$it ms" } ?: "none"} . Saturated: ${lux.saturated}",
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontFamily.Monospace
                 )
                 Text("Change-only sensors emit only when light changes. Kept separate from camera luma.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
-        LabCard(title = "Stationary vibration") {
-            Text("Available inside magnetic visits when mounted on the same surface with equal pose. Rejected during handling or clipping. No frequency claim without validated bandwidth.", style = MaterialTheme.typography.bodySmall)
+        LabCard(title = "Stationary vibration (${vibrations.size} recorded)") {
+            if (vibrations.isEmpty()) {
+                Text("No stationary vibration observation recorded yet. Captured inside mounted magnetic visits; withheld during handheld use, handling, or clipping.", style = MaterialTheme.typography.bodySmall)
+            } else {
+                vibrations.take(10).forEach { v ->
+                    val line = v.valuePrimary?.let { "%.4f %s (eligible=%s)".format(Locale.US, it, v.unit, v.eligible) }
+                        ?: "withheld: ${v.reason ?: "unavailable"}"
+                    Text(line, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+            Text("No frequency claim without validated accelerometer bandwidth.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         LabCard(title = "Optional audio summary") {
             Text(
@@ -105,17 +141,20 @@ fun ContextScreen(
 @Composable
 fun DiaryScreen(
     entries: List<DiaryEntry>,
-    onAdd: (rating: Int, activity: String, interruptions: String, willing: Boolean, note: String?) -> Unit,
+    pairs: List<DiaryPairRecord>,
+    onAdd: (rating: Int, activity: String, interruptions: String, willing: Boolean?, note: String?) -> Unit,
+    onPair: (firstId: String, secondId: String) -> Unit,
     onDelete: (String) -> Unit,
     onEraseAll: () -> Unit,
     onBack: () -> Unit
 ) {
-    var rating by remember { mutableStateOf<Int?>(null) }
-    var activity by remember { mutableStateOf("") }
-    var interruptions by remember { mutableStateOf("") }
-    var willing by remember { mutableStateOf(true) }
-    var note by remember { mutableStateOf("") }
-    var consent by remember { mutableStateOf(false) }
+    var rating by rememberSaveable { mutableStateOf<Int?>(null) }
+    var activity by rememberSaveable { mutableStateOf("") }
+    var interruptions by rememberSaveable { mutableStateOf("") }
+    var willing by rememberSaveable { mutableStateOf<Boolean?>(null) }
+    var note by rememberSaveable { mutableStateOf("") }
+    var consent by rememberSaveable { mutableStateOf(false) }
+    var pairFirstId by rememberSaveable { mutableStateOf<String?>(null) }
 
     ScreenScaffold(
         title = "Comfort diary",
@@ -137,9 +176,15 @@ fun DiaryScreen(
             OutlinedTextField(value = activity, onValueChange = { activity = it }, label = { Text("Activity") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(value = interruptions, onValueChange = { interruptions = it }, label = { Text("Interruptions") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(value = note, onValueChange = { note = it }, label = { Text("Private note (optional)") }, modifier = Modifier.fillMaxWidth())
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(checked = willing, onCheckedChange = { willing = it })
-                Text("Willing to repeat check", style = MaterialTheme.typography.bodySmall)
+            Text("Willing to repeat check (optional):", style = MaterialTheme.typography.bodySmall)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf(true to "Yes", false to "No", null to "Unanswered").forEach { (v, lbl) ->
+                    OutlinedButton(
+                        onClick = { willing = v },
+                        modifier = Modifier.weight(1f),
+                        border = BorderStroke(if (willing == v) 2.dp else 1.dp, if (willing == v) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.outline)
+                    ) { Text(lbl, maxLines = 1) }
+                }
             }
             Row(
                 modifier = Modifier.fillMaxWidth().clickable { consent = !consent },
@@ -152,23 +197,36 @@ fun DiaryScreen(
                 onClick = {
                     val r = rating ?: return@Button
                     onAdd(r, activity.trim().ifEmpty { "unspecified" }, interruptions.trim(), willing, note.trim().ifEmpty { null })
-                    rating = null; activity = ""; interruptions = ""; note = ""; consent = false
+                    rating = null; activity = ""; interruptions = ""; note = ""; willing = null; consent = false
                 },
                 enabled = rating != null && consent,
                 modifier = Modifier.fillMaxWidth()
             ) { Text("Save diary entry") }
         }
 
-        LabCard(title = "Saved entries (${entries.size})") {
+        LabCard(title = "Saved entries (${entries.size}) . Explicit pairs (${pairs.size})") {
             if (entries.isEmpty()) {
                 Text("No diary entries saved.", style = MaterialTheme.typography.bodySmall)
             } else {
                 entries.forEach { e ->
+                    val isFirst = pairFirstId == e.diaryId
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
-                            Text("Comfort ${e.comfortRating}/5 · ${e.activity}", fontWeight = FontWeight.Medium)
+                            Text("Comfort ${e.comfortRating}/5 . ${e.activity}", fontWeight = FontWeight.Medium)
+                            val wTxt = when {
+                                !e.willingAnswered -> "willing: unanswered"
+                                e.willingToRepeat -> "willing: yes"
+                                else -> "willing: no"
+                            }
+                            Text(wTxt, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             if (!e.note.isNullOrBlank()) Text(e.note, style = MaterialTheme.typography.bodySmall)
                         }
+                        TextButton(onClick = {
+                            val first = pairFirstId
+                            if (first == null) pairFirstId = e.diaryId
+                            else if (first == e.diaryId) pairFirstId = null
+                            else { onPair(first, e.diaryId); pairFirstId = null }
+                        }) { Text(if (isFirst) "Cancel pair" else if (pairFirstId != null) "Pair here" else "Pair") }
                         TextButton(onClick = { onDelete(e.diaryId) }) { Text("Delete") }
                     }
                 }
@@ -198,7 +256,7 @@ fun OpticsScreen(
                     Column(Modifier.padding(vertical = 4.dp)) {
                         Text("Lens ${l.cameraId} (${l.lensFacing})", fontWeight = FontWeight.SemiBold)
                         Text(
-                            "Clock: ${l.timestampSource} · 1080p YUV: ${l.supports1080pYuv} · AE lock: ${l.supportsAeLock} · AWB lock: ${l.supportsAwbLock} · AF off: ${l.supportsAfOff} · OIS: ${l.supportsOis} · EIS: ${l.supportsEis}",
+                            "Clock: ${l.timestampSource} . 1080p YUV: ${l.supports1080pYuv} . AE lock: ${l.supportsAeLock} . AWB lock: ${l.supportsAwbLock} . AF off: ${l.supportsAfOff} . OIS: ${l.supportsOis} . EIS: ${l.supportsEis}",
                             style = MaterialTheme.typography.bodySmall,
                             fontFamily = FontFamily.Monospace
                         )
@@ -220,24 +278,24 @@ fun OpticsScreen(
 fun EvidenceScreen(
     cards: List<EvidenceCard>,
     recommendation: NextPointRecommendation,
-    onJumpToPoint: (String) -> Unit,
+    onJumpToPoint: () -> Unit,
     onBack: () -> Unit
 ) {
     ScreenScaffold(
         title = "Evidence & next check",
-        subtitle = "Versioned deterministic rules. Unrelated channels are never summed.",
+        subtitle = "Versioned deterministic rules grounded in saved facts. Unrelated channels are never summed.",
         onBack = onBack
     ) {
         LabCard(title = "Recommended next action") {
             Text(recommendation.reason, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
             if (!recommendation.finished && recommendation.label != null) {
-                Button(onClick = { onJumpToPoint(recommendation.label) }, modifier = Modifier.fillMaxWidth()) {
+                Button(onClick = onJumpToPoint, modifier = Modifier.fillMaxWidth()) {
                     Text("Go to ${recommendation.label}")
                 }
             }
         }
         cards.forEach { card ->
-            LabCard(title = "${card.ruleId} · ${card.reliability}") {
+            LabCard(title = "${card.ruleId} . ${card.reliability}") {
                 Text(card.explanation, style = MaterialTheme.typography.bodyMedium)
                 Text("Alternatives: ${card.alternatives.joinToString(", ")}", style = MaterialTheme.typography.bodySmall)
                 Text("Unresolved: ${card.unresolvedFactors.joinToString(", ")}", style = MaterialTheme.typography.bodySmall)
@@ -253,28 +311,43 @@ fun HistoryAndSettingsScreen(
     rooms: List<RoomRecord>,
     visits: List<VisitRecord>,
     pointLabels: Map<String, String>,
+    selectedExportVisitIds: Set<String>,
+    exportPreview: ExportPlanPreview?,
     statusMessage: String?,
+    onToggleExportVisit: (String) -> Unit,
+    onSelectAllExportVisits: (Boolean) -> Unit,
+    onPreviewExport: (includeRaw: Boolean, includeDiary: Boolean, deIdentify: Boolean) -> Unit,
+    onExportPackage: (includeRaw: Boolean, includeDiary: Boolean, deIdentify: Boolean) -> Unit,
+    onImportPackage: (retainRawOptIn: Boolean) -> Unit,
     onRenameRoom: (String, String) -> Unit,
     onDeleteRoom: (String) -> Unit,
     onOpenVisitCompare: (String) -> Unit,
     onDeleteVisit: (String) -> Unit,
-    onExportPackage: (includeRaw: Boolean, includeDiary: Boolean, deIdentify: Boolean) -> Unit,
-    onImportPackage: () -> Unit,
     onReconcileStorage: () -> Unit,
     onEraseAll: () -> Unit,
     onOpenProbe: () -> Unit,
     onBack: () -> Unit
 ) {
-    var includeRaw by remember { mutableStateOf(false) }
-    var includeDiary by remember { mutableStateOf(false) }
-    var deIdentify by remember { mutableStateOf(true) }
-    var confirmEraseAll by remember { mutableStateOf(false) }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var includeRaw by rememberSaveable { mutableStateOf(false) }
+    var includeDiary by rememberSaveable { mutableStateOf(false) }
+    var deIdentify by rememberSaveable { mutableStateOf(true) }
+    var retainRawOnImport by rememberSaveable { mutableStateOf(false) }
+    var confirmEraseAll by rememberSaveable { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<RoomRecord?>(null) }
-    var renameDraft by remember { mutableStateOf("") }
+    var renameDraft by rememberSaveable { mutableStateOf("") }
+
+    val filteredVisits = remember(visits, pointLabels, searchQuery) {
+        val q = searchQuery.trim().lowercase()
+        if (q.isEmpty()) visits else visits.filter { v ->
+            val pl = (pointLabels[v.pointId] ?: v.pointId).lowercase()
+            pl.contains(q) || v.visitId.lowercase().contains(q) || v.decision.lowercase().contains(q) || v.role.lowercase().contains(q)
+        }
+    }
 
     ScreenScaffold(
         title = "History, export & privacy",
-        subtitle = "App-private storage, backups disabled, user-controlled exports.",
+        subtitle = "App-private storage, backups disabled, explicit user-selected Exchange v2 exports.",
         onBack = onBack
     ) {
         if (statusMessage != null) {
@@ -283,10 +356,18 @@ fun HistoryAndSettingsScreen(
             }
         }
 
-        LabCard(title = "Export / import (package v1 ZIP)") {
+        LabCard(title = "Export / import (Exchange v2 ZIP)") {
+            Text(
+                "Selected visits: ${selectedExportVisitIds.size} of ${visits.size} (unselected visits and notes are never exported).",
+                style = MaterialTheme.typography.bodySmall
+            )
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { onSelectAllExportVisits(true) }, modifier = Modifier.weight(1f)) { Text("Select all", maxLines = 1) }
+                OutlinedButton(onClick = { onSelectAllExportVisits(false) }, modifier = Modifier.weight(1f)) { Text("Clear", maxLines = 1) }
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(checked = deIdentify, onCheckedChange = { deIdentify = it })
-                Text("De-identify aliases & IDs (recommended)", style = MaterialTheme.typography.bodySmall)
+                Text("De-identify aliases, IDs, timestamps & diary text", style = MaterialTheme.typography.bodySmall)
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(checked = includeRaw, onCheckedChange = { includeRaw = it })
@@ -296,12 +377,31 @@ fun HistoryAndSettingsScreen(
                 Checkbox(checked = includeDiary, onCheckedChange = { includeDiary = it })
                 Text("Include separate diary entries (opt-in)", style = MaterialTheme.typography.bodySmall)
             }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(checked = retainRawOnImport, onCheckedChange = { retainRawOnImport = it })
+                Text("Retain imported raw CSVs privately (24 h opt-in)", style = MaterialTheme.typography.bodySmall)
+            }
             Text("Warning: destination document providers may sync exported files independently.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            OutlinedButton(
+                onClick = { onPreviewExport(includeRaw, includeDiary, deIdentify) },
+                enabled = visits.isNotEmpty(),
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("Preview export selection") }
+            if (exportPreview != null) {
+                Text(
+                    "Preview: ${exportPreview.selectedVisitCount} visits, ${exportPreview.roomCount} rooms, ${exportPreview.passCount} passes, ${exportPreview.rawAvailableCount} raw CSVs, ${exportPreview.diaryEntryCount} diary.",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace
+                )
+                exportPreview.omissions.forEach { om ->
+                    Text("- $om", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = { onExportPackage(includeRaw, includeDiary, deIdentify) }, enabled = visits.isNotEmpty(), modifier = Modifier.weight(1f)) {
                     Text("Export ZIP")
                 }
-                OutlinedButton(onClick = onImportPackage, modifier = Modifier.weight(1f)) {
+                OutlinedButton(onClick = { onImportPackage(retainRawOnImport) }, modifier = Modifier.weight(1f)) {
                     Text("Import ZIP")
                 }
             }
@@ -324,20 +424,29 @@ fun HistoryAndSettingsScreen(
             }
         }
 
-        LabCard(title = "Saved visits (${visits.size})") {
-            if (visits.isEmpty()) {
-                Text("No saved visits yet.", style = MaterialTheme.typography.bodySmall)
+        LabCard(title = "Saved visits (${filteredVisits.size}/${visits.size})") {
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                label = { Text("Filter visits by point, ID, decision, role") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            if (filteredVisits.isEmpty()) {
+                Text("No saved visits match.", style = MaterialTheme.typography.bodySmall)
             } else {
-                visits.take(25).forEach { v ->
+                filteredVisits.forEach { v ->
                     val pl = pointLabels[v.pointId] ?: v.pointId
+                    val checked = v.visitId in selectedExportVisitIds
                     Row(
-                        Modifier.fillMaxWidth().clickable { onOpenVisitCompare(v.visitId) }.padding(vertical = 4.dp),
+                        Modifier.fillMaxWidth().padding(vertical = 4.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(Modifier.weight(1f)) {
-                            Text("$pl · ${v.decision} (${v.role})", fontWeight = FontWeight.Medium)
-                            Text("id=${v.visitId.take(12)} · ${v.retentionPolicy}", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                        Checkbox(checked = checked, onCheckedChange = { onToggleExportVisit(v.visitId) })
+                        Column(Modifier.weight(1f).clickable { onOpenVisitCompare(v.visitId) }) {
+                            Text("$pl . ${v.decision} (${v.role})", fontWeight = FontWeight.Medium)
+                            Text("id=${v.visitId.take(12)} . ${v.retentionPolicy}", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
                         }
                         TextButton(onClick = { onDeleteVisit(v.visitId) }) { Text("Delete") }
                     }
@@ -357,7 +466,7 @@ fun HistoryAndSettingsScreen(
                     Text("Delete all local data")
                 }
             } else {
-                Text("Deletes all rooms, visits, raw chunks, comparisons, and diary entries on this phone. External exports stay under their destination control.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.tertiary)
+                Text("Deletes all rooms, visits, passes, raw chunks, comparisons, and diary entries on this phone. External exports stay under their destination control.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.tertiary)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(onClick = { onEraseAll(); confirmEraseAll = false }, modifier = Modifier.weight(1f)) { Text("Confirm delete all") }
                     OutlinedButton(onClick = { confirmEraseAll = false }, modifier = Modifier.weight(1f)) { Text("Cancel") }
