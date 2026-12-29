@@ -141,34 +141,40 @@ class EvidenceAndContextTest {
             WifiObservation(ts, ageKnown, if (ageKnown) ageMs else null, rssi, freq, rx, rx, key)
 
         val now = 10_000_000_000L
+        val t1 = now - 600_000_000L
+        val t2 = now - 500_000_000L
+        val t3 = now - 400_000_000L
+        val t4 = now - 300_000_000L
+        val t5 = now - 200_000_000L
+        val t6 = now - 100_000_000L
         // Stale / unknown age -> FRESHNESS_UNVERIFIED, no trend.
-        val stale = LinkComparison.summarizeLeg("ref", listOf(obs(1, -53, 400, ageKnown = false)), now)
+        val stale = LinkComparison.summarizeLeg("ref", listOf(obs(t1, -53, 400, ageKnown = false)), now)
         assertEquals(dev.fieldlab.probe.evidence.WifiLegStatus.FRESHNESS_UNVERIFIED, stale.status)
 
         // -53 to -70 dBm = -17 dB drop with rate drop -> obstruction/placement/roaming.
-        val ref = LinkComparison.summarizeLeg("ref", listOf(obs(1, -53, 400), obs(2, -53, 400), obs(3, -53, 400)), now)
-        val candDrop = LinkComparison.summarizeLeg("cand", listOf(obs(4, -70, 120), obs(5, -70, 120), obs(6, -70, 120)), now)
+        val ref = LinkComparison.summarizeLeg("ref", listOf(obs(t1, -53, 400), obs(t2, -53, 400), obs(t3, -53, 400)), now)
+        val candDrop = LinkComparison.summarizeLeg("cand", listOf(obs(t4, -70, 120), obs(t5, -70, 120), obs(t6, -70, 120)), now)
         val cmpDrop = LinkComparison.compareLegs(ref, candDrop)
         assertTrue(cmpDrop.trendEligible)
         assertEquals(-17.0, cmpDrop.rssiDeltaDb!!, 1e-9)
         assertTrue(cmpDrop.alternatives.contains("body_obstruction"))
 
         // Steady RSSI with rate drop -> contention/interference/adaptation.
-        val candCont = LinkComparison.summarizeLeg("cand", listOf(obs(4, -54, 150), obs(5, -54, 150), obs(6, -54, 150)), now)
+        val candCont = LinkComparison.summarizeLeg("cand", listOf(obs(t4, -54, 150), obs(t5, -54, 150), obs(t6, -54, 150)), now)
         val cmpCont = LinkComparison.compareLegs(ref, candCont)
         assertTrue(cmpCont.trendEligible)
         assertTrue(cmpCont.alternatives.contains("contention"))
 
         // Band switch between legs withheld.
-        val candBand = LinkComparison.summarizeLeg("cand", listOf(obs(4, -55, 150, freq = 2412), obs(5, -55, 150, freq = 2412), obs(6, -55, 150, freq = 2412)), now)
+        val candBand = LinkComparison.summarizeLeg("cand", listOf(obs(t4, -55, 150, freq = 2412), obs(t5, -55, 150, freq = 2412), obs(t6, -55, 150, freq = 2412)), now)
         assertFalse(LinkComparison.compareLegs(ref, candBand).trendEligible)
 
         // Unverified association withheld.
-        val candUnv = LinkComparison.summarizeLeg("cand", listOf(obs(4, -55, 150, key = null), obs(5, -55, 150, key = null), obs(6, -55, 150, key = null)), now)
+        val candUnv = LinkComparison.summarizeLeg("cand", listOf(obs(t4, -55, 150, key = null), obs(t5, -55, 150, key = null), obs(t6, -55, 150, key = null)), now)
         assertFalse(LinkComparison.compareLegs(ref, candUnv).trendEligible)
 
         // App stall while rates steady -> unresolved.
-        val candSame = LinkComparison.summarizeLeg("cand", listOf(obs(4, -53, 400), obs(5, -53, 400), obs(6, -53, 400)), now)
+        val candSame = LinkComparison.summarizeLeg("cand", listOf(obs(t4, -53, 400), obs(t5, -53, 400), obs(t6, -53, 400)), now)
         assertTrue(LinkComparison.compareLegs(ref, candSame, appStalledWhileRatesSteady = true).alternatives.contains("unresolved"))
     }
 
