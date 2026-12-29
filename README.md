@@ -1,72 +1,132 @@
-# FieldLab starter
+# FieldLab
 
-A source handoff for phone-only room surveys. Read **HANDOFF.md** for the implementation backlog, evidence, limitations and agent start instruction. There is no prebuilt APK or trained neural network in this archive.
+> **A phone compass is not a radiation meter. Measure the room anyway, and prove what actually moved.**
 
-| Path | Contents |
+[![CI](https://github.com/manoj-ck2008/FieldLab/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/manoj-ck2008/FieldLab/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Android: API 31-37 | 16 KB](https://img.shields.io/badge/Android-API%2031--37%20%7C%2016%20KB-3DDC84.svg)](#build-flavors)
+[![Core: C++20 | Kotlin](https://img.shields.io/badge/Core-C%2B%2B20%20%7C%20Kotlin-00599C.svg)](#architecture)
+
+Offline Android room-survey instrument backed by a scalar C++20 math engine, SQLite v3, and deterministic evidence rules. A room survey tool should not need an account, a cloud call, or a made-up safety score to tell you spot B3 shifted by +3.4 uT while your reference spot at B2 moved by +2.9 uT.
+
+Every core calculation runs locally on the phone with zero internet permission, zero cloud backups, and zero neural guesswork. When a sensor is missing, jittery, or unvalidated on hardware, FieldLab says so instead of fabricating a green badge.
+
+## Why It Exists
+
+- **Physics over guesswork:** Measures calibrated magnetic flux density (`uT`), separates the slow DC total from exploratory 50 Hz AC fits (calling out 150 Hz aliasing at 200 Hz sampling), tracks IMU handling windows, and checks your reference point before attributing a change to a spot.
+- **Zero-trust privacy by default:** The core APK asks for no `INTERNET`, no `CAMERA`, no `RECORD_AUDIO`, and no location permission. Backups are off (`allowBackup=false`). Clearing an export selection disables preview and export at every layer so empty never widens to "export everything."
+- **Match before you subtract:** Comparisons check room, geometry revision, point, device lineage, pose, handset marker, height, mounting, surface, settings, and processing revision. Different poses (`flat` vs `upright`) refuse to subtract. Single baselines show raw deltas and withhold standardized indices. Alerts stay off until held-out hardware surveys earn them.
+- **Deterministic core, zero silent magic:** All numerical work lives in header-only C++20 (`-ffp-contract=off`), cross-checked against independent Python/NumPy oracles down to `1e-14`. Spatial interpolation overlays and learned models stay disabled until real room data proves they beat measured cells.
+
+## Architecture
+
+```mermaid
+flowchart TD
+    UI["Jetpack Compose UI (Off-UI-Thread StateFlow)"] --> CTRL["FieldLabController + Explicit CaptureIntent"]
+    CTRL --> COORD["CaptureCoordinator (Monotonic ns, Foreground-Only)"]
+    CTRL --> OPT["OpticalSessionController (Optics Flavor Only, In-Memory)"]
+    CTRL --> AUX["Passive Wi-Fi 3-Leg / LuxTracker / Isolated Diary"]
+    COORD --> JNI["JNI v2 Direct ByteBuffer Bridge (16 KB ELF Aligned)"]
+    OPT --> JNI
+    JNI --> CPP["Scalar C++20 Core: fieldlab.hpp / optics.hpp / map.hpp"]
+    CTRL --> DB[("SQLite v3 + Atomic .flch Raw Chunks (24 h Opt-In)")]
+    DB --> CMP["EligibilityPolicy + ComparisonEngine + EvidenceAssembler"]
+    DB --> EX["Exchange v2 Streaming ZIP + Destination-Only Replay"]
+```
+
+| Directory | What Lives Here |
 |---|---|
-| `android/` | Kotlin engineering probe. Foreground magnetic visit, capability list, Wi-Fi callback, JNI and user-initiated export. Source only. |
-| `core/fieldlab.hpp` | C++20 quality checks and single-frequency, three-axis least-squares fit |
-| `core/map.hpp` | C++20 ordinary kriging for a small scalar grid with support checks |
-| `tools/` | CSV replay, synthetic data generator, conversion, blocked survey evaluation and benchmark runner |
-| `tests/` | C++ checks, independent NumPy oracles and end-to-end scenarios |
-| `samples/` | Generated inputs only. Nothing was collected from a handset. |
-| `results/` | Recorded x86-64 numeric tests, benchmarks and two reconstruction stress cases |
-| `specs/` | Blank device report for real measurements |
+| `core/` | Scalar C++20 kernels: `fieldlab.hpp` (magnetic quality + 50 Hz fit), `optics.hpp` (NCC + subpixel + robust affine), `map.hpp` (`ZoneMap` kriging + abstention guards) |
+| `android/` | Kotlin + Jetpack Compose app, JNI bridge (`cpp/bridge.cpp`), SQLite v3 store, Exchange v2 codec, JVM and Android instrumented suites |
+| `tests/` | C++ test binaries (`check.cpp`, `optics_check.cpp`, `zonemap_check.cpp`), NumPy oracle (`oracle.py`), optics C++/NumPy parity (`optics_reference.py`), P04 boundary and scenario checks |
+| `tools/` | Host replay CLI (`replay.cpp`), microbenchmark (`bench.cpp`), CSV converter (`convert.py`), 7-mask spatial holdout harness (`survey_extended.py`) |
+| `samples/` | Generated synthetic inputs only (zero real handset recordings committed) |
+| `docs/` | Concise deep dives: [architecture.md](docs/architecture.md), [exchange-v2.md](docs/exchange-v2.md), [device-testing.md](docs/device-testing.md) |
 
-## Reproduce the host checks
+## Build Flavors
 
-Use a C++20 compiler, GNU Make, Python 3.10+ and NumPy. The recorded run used GCC 14.2 and NumPy 2.3.5. Run commands from this directory. Use a Python environment of your choice. Only the independent oracle requires NumPy. On Windows these commands work in a suitable WSL environment.
+Both flavors package `arm64-v8a` and `x86_64`, use uncompressed 16 KB page-aligned native libraries (`zipalign -P 16`, `0x4000` ELF `LOAD`, `GNU_RELRO`), and install cleanly side-by-side.
 
-~~~sh
-make -j3 all
-make test
-make bench
-python3 tools/bench_runs.py build/bench > build/new-bench.json
-make sanitize
-~~~
+| Flavor | Application ID | Permissions Declared | Intended Use |
+|---|---|---|---|
+| `core` | `dev.fieldlab.probe` | `ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE` | Default permission-minimal room survey app. Live camera capture disabled. |
+| `optics` | `dev.fieldlab.probe.optics` | Above + `CAMERA` (optional hardware, on-demand prompt) | Engineering build wiring foreground Camera2 `OpticalSessionController` to `libfieldlab.so`. Frames stay in memory and never touch disk. |
 
-An untraced Linux runner is recommended for the leak checker. Under a debugger or traced sandbox, LeakSanitizer may fail before reporting. The recorded address/undefined-behaviour checks used `ASAN_OPTIONS=detect_leaks=0 make sanitize` in that situation. Do a separate leak check before release.
+## Quickstart
 
-## Exercise actual inference
+### 1. Host C++20 Engine, Sanitizers, and NumPy Oracles
 
-~~~sh
+Requires a C++20 compiler (`g++` or `clang++`), GNU Make, Python 3.10+, and `numpy`. On Windows, run inside WSL.
+
+```bash
+make all
+make test-all
+ASAN_OPTIONS=detect_leaks=1 make sanitize-all
+```
+
+Observed output on Linux x86-64 (GCC 13.3 and Clang 19.1, Python 3.13 + NumPy 2.4.3):
+
+```text
+147 native checks passed
+{"seed": 683075, "magnetic_runs": 30, "max_fit_error_uT": 5.773159728050814e-15, "max_norm_error_uT": 0.0, "malformed_files_rejected": 8}
+14 P04 boundary, precedence, alias and converter checks passed
+37 optics checks passed
+100 zonemap checks passed
+OK exact C++ vs Python/NumPy parity verified (11 fixtures)
+```
+
+Run the standalone CLI against bundled synthetic fixtures:
+
+```bash
 ./build/replay mag samples/synthetic-tone50.csv
 ./build/replay mag samples/synthetic-alias150.csv
-./build/replay map samples/synthetic-smooth.csv > build/map.csv
-python3 tools/survey.py build/replay samples/synthetic-smooth.csv
-python3 tools/survey.py build/replay samples/synthetic-spike.csv
-~~~
+python3 tools/survey_extended.py build/replay samples/synthetic-spike.csv
+```
 
-Both generated tones yield about 1 µT RMS at the 50 Hz fit. One is really 150 Hz, illustrating an ambiguity at 200 samples/s. The full example grid has no holes. To see a single prediction, remove one interior point or run this example.
+Both generated tones produce ~1 uT RMS at the 50 Hz fit because 150 Hz aliases to 50 Hz at 200 samples/s. That is why FieldLab marks exploratory fits accordingly instead of claiming certainty.
 
-~~~sh
-printf 'x,y,value\n1,0,10\n0,1,10\n2,1,10\n1,2,10\n' > build/cross.csv
-./build/replay map build/cross.csv | grep '^1,1,'
-~~~
+### 2. Android Build, Unit Tests, and Lint
 
-The centre should be estimated at 10. The map CLI always prints all 81 possible cells, including blanks for unsupported queries. Use one quantity and one visit condition per file. `model_sd` is in default covariance units. It has no calibrated coverage. The CLI does not know the physical geometry of your room.
+Requires JDK 17, Android SDK 37 (`minSdk 31`), Build Tools `36.0.0`, NDK `28.2.13676358`, and CMake `3.22.1`.
 
-## Android probe
+```bash
+cd android
 
-Keep the whole tree intact. Open `android/` in Android Studio. Use JDK 17, Gradle 9.6.0, Android SDK platform 37, SDK Build Tools 36.0.0, NDK 28.2.13676358 and CMake 3.22.1. The Gradle wrapper binary and SDK are not bundled. With a matching Gradle installation, run the following from `android/`.
+# Run all 45 JVM unit tests across both flavors
+./gradlew :app:testCoreDebugUnitTest :app:testOpticsDebugUnitTest
 
-~~~sh
-gradle wrapper --gradle-version 9.6.0
-./gradlew :app:assembleDebug :app:lintDebug
-./gradlew :app:installDebug
-~~~
+# Run Release Lint (0 errors)
+./gradlew :app:lintCoreRelease :app:lintOpticsRelease
 
-Windows uses `gradlew.bat`. Building may require standard Android dependency downloads. Runtime sensing requires no account or internet service. The app has no INTERNET permission. The original authoring environment lacked the Android toolchain. Verify the actual build and fill `specs/DEVICE-REPORT.md` before treating it as working on a handset.
+# Assemble debug APKs
+./gradlew :app:assembleCoreDebug :app:assembleOpticsDebug
 
-Set the phone down, start one visit and leave it untouched. The app waits 2 s and records for 12 s. Save the CSV before starting another visit. Leaving the Activity during recording cancels it. Rotation, process death and Activity recreation can discard the in-memory sample. The probe is deliberately transient. The handset's system document picker controls where an export goes. Prefer a local destination.
+# Run all instrumented tests on a connected emulator or device
+./gradlew :app:connectedCoreDebugAndroidTest
+```
 
-## Input formats
+### Release Signing
 
-- Native probe — `t_ns,x_uT,y_uT,z_uT,accuracy`. Time is integer nanoseconds from the capture origin. Accuracy is Android’s 0–3 status. The replay code reserves −1 for unavailable metadata. An unreliable 0 withholds the 50 Hz fit. The total remains a raw diagnostic.
-- Viewer — `time_s,x_uT,y_uT,z_uT`. Relative seconds and three microtesla values. The original browser lab does not consume the native five-column format. Convert with `python3 tools/convert.py captures/visit.csv build/viewer.csv`. The converter rejects unreliable or unknown accuracy and refuses to overwrite an existing file. The standalone CLI also reads this four-column format.
-- Grid — `x,y,value`. Integer cell coordinates 0–8, finite scalar, no duplicate cells. Omit unknowns. Do not use zero as a missing value.
-- These replay formats are narrow, comma-delimited, unquoted and use decimal points. Keep reference and test files separate. The native limit is 8,192 samples per visit. A rejected file returns a nonzero process status. A withheld frequency result returns successful JSON with `fit50_uT` set to null.
+Release builds (`:app:assembleCoreRelease`, `:app:assembleOpticsRelease`) never embed keystore passwords in Gradle files. Supply a local keystore via gitignored `android/local.signing.properties` (`storePassword`, `keyPassword`, `keyAlias` paired with `android/local-test.jks`) or environment variables (`FIELDLAB_LOCAL_KS_PASS`, `FIELDLAB_LOCAL_KEY_PASS`, `FIELDLAB_LOCAL_KEY_ALIAS`). Keep all `.jks`, `.keystore`, and `.signing.properties` files out of Git.
 
-## Scope
+## Verification & Honest Hardware Status
 
-The probe does not yet capture video, audio or motion, run neural inference, save a permanent map, or detect interference causes. Only the magnetic core is currently connected to JNI. The spatial code is tested on the host. Porting it into the product requires the support and validation steps in the handoff. Never use these experiments for radiation safety, health advice or emergency decisions.
+FieldLab separates what is verified in software/emulation from what still requires a physical handset. No hardware reading is fabricated, and no release gate is marked passed without physical proof.
+
+| Gate | Status | Observed Result |
+|---|---|---|
+| Host C++20 + Sanitizers (GCC 13.3 & Clang 19.1) | Passing | 284 C++ checks (`147` magnetic, `37` optics, `100` ZoneMap), ASan/UBSan/LSan 0 leaks, NumPy oracle `5.77e-15 uT`, 11 C++/NumPy optics parity fixtures |
+| Android JVM Suite (`core` + `optics`) | Passing | `45 / 45` passed, `0` failed, `0` skipped |
+| Android Instrumented Suite (API 37 `x86_64` 16 KB Emulator) | Passing | `18 / 18` `coreDebug` across 9 suites + `2 / 2` `opticsDebug` (covers F01-F16, 12-combo privacy ZIP decode, F12 repeat isolation, 22-stop F06, 84-stop 9x9, W07 2-restart replay, populated v2->v3 recovery) |
+| Signed Release Packaging & 16 KB Runtime Smoke | Passing | `zipalign -P 16` OK, `0x4000` ELF `LOAD` + `GNU_RELRO` on all 4 `.so`, `run-as` refused, v2 -> v3 -> v4 upgrade + live dark/1.3x font toggle + side-by-side `.optics` launch with `0` fatal logcat errors |
+| Physical Handset & Human Gates (D1 / D2 / D3) | **Pending Hardware** | Physical handset probe baseline, motion/thermal controls, `arm64-v8a` runtime JNI, API 31 runtime, TalkBack traversal, optical sham trials, dense room surveys, and unfamiliar-user comprehension remain open until executed on a physical phone. See [docs/device-testing.md](docs/device-testing.md). |
+
+## Hard Scientific Boundaries
+
+- FieldLab measures local magnetic flux density, passive Wi-Fi link telemetry, ambient light, stationary accelerometer residuals, optional isolated comfort notes, and (in `optics`) relative grayscale texture shifts.
+- It does **not** output radiation dose (`uSv/h`), SAR, RF power density, electric field strength, air quality, medical advice, or "safe room" scores.
+- Spatial interpolation overlays (`ZoneMap` JNI) and learned models remain excluded by default because synthetic hidden-spike stress tests defeat smooth-field assumptions and zero real handset training datasets exist yet.
+
+## License
+
+[MIT](LICENSE)
