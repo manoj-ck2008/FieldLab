@@ -282,10 +282,12 @@ fun SetupScreen(
     selectedPointId: String?,
     selectedPointLabel: String,
     routeKind: RouteKind,
+    captureIntent: CaptureIntent?,
     abaPointAId: String?,
     abaPointBId: String?,
     settleSeconds: Int,
     activePassProjection: PassMapProjection?,
+    statusMessage: String?,
     onCreateRoom: (alias: String, isGrid: Boolean, gridSize: Int) -> Unit,
     onAddLandmark: (label: String, isRef: Boolean) -> Unit,
     onSelectRoom: (String) -> Unit,
@@ -294,6 +296,7 @@ fun SetupScreen(
     onSelectAbaPoints: (String?, String?) -> Unit,
     onSelectSettleSeconds: (Int) -> Unit,
     onStartPass: (RouteKind) -> Unit,
+    onResumePass: (String) -> Unit,
     onBeginCapture: (
         pose: String,
         marker: String,
@@ -330,6 +333,55 @@ fun SetupScreen(
         subtitle = "Rest the phone cleanly before starting. $settleSeconds s settle + 12 s quiet recording.",
         onBack = onBack
     ) {
+        if (statusMessage != null) {
+            LabCard(title = "Status") {
+                Text(statusMessage, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+            }
+        }
+
+        LabCard(title = "Resolved capture target") {
+            val targetRoomAlias = rooms.firstOrNull { it.roomId == captureIntent?.roomId }?.alias ?: selectedRoom?.alias ?: "No room"
+            when (captureIntent) {
+                is CaptureIntent.SinglePoint -> {
+                    Text(
+                        "Single-point capture: ${captureIntent.pointLabel} in $targetRoomAlias (rev ${captureIntent.geometryRev})",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        "Pending guided passes will NOT redirect this capture.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                is CaptureIntent.GuidedStop -> {
+                    Text(
+                        "Guided pass (${captureIntent.direction}) stop #${captureIntent.stopOrdinal}/${captureIntent.totalStops}: ${captureIntent.pointLabel} (${captureIntent.role}) in $targetRoomAlias (rev ${captureIntent.geometryRev})",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                null -> {
+                    Text(
+                        "No explicit target locked yet. Tap a point below or create/resume a pass.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            val viewedPass = activePassProjection?.summary
+            val viewedNext = viewedPass?.nextStop
+            if (viewedPass != null && viewedNext != null && (captureIntent !is CaptureIntent.GuidedStop || captureIntent.passId != viewedPass.pass.passId)) {
+                val viewedLbl = points.firstOrNull { it.pointId == viewedNext.pointId }?.label ?: viewedNext.pointId
+                OutlinedButton(
+                    onClick = { onResumePass(viewedPass.pass.passId) },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Switch to viewed pass stop #${viewedNext.ordinal} ($viewedLbl)")
+                }
+            }
+        }
+
         LabCard(title = "Room (${rooms.size} local)") {
             if (rooms.size > 4) {
                 OutlinedTextField(
@@ -547,6 +599,11 @@ fun SetupScreen(
             }
         }
 
+        val startLabel = when (captureIntent) {
+            is CaptureIntent.SinglePoint -> "Start single capture at ${captureIntent.pointLabel}"
+            is CaptureIntent.GuidedStop -> "Start stop #${captureIntent.stopOrdinal}/${captureIntent.totalStops} at ${captureIntent.pointLabel}"
+            null -> "Start quiet capture at $selectedPointLabel"
+        }
         Button(
             onClick = {
                 onBeginCapture(
@@ -563,7 +620,7 @@ fun SetupScreen(
             },
             modifier = Modifier.fillMaxWidth()
         ) {
-            Text("Start quiet capture at $selectedPointLabel")
+            Text(startLabel)
         }
     }
 }

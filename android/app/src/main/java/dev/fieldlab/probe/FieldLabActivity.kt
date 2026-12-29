@@ -43,6 +43,7 @@ import dev.fieldlab.probe.nativecore.NativeAnalyzer
 import dev.fieldlab.probe.session.CaptureCoordinator
 import dev.fieldlab.probe.survey.RouteKind
 import dev.fieldlab.probe.ui.AppScreen
+import dev.fieldlab.probe.ui.CaptureIntent
 import dev.fieldlab.probe.ui.CaptureScreen
 import dev.fieldlab.probe.ui.CompareScreen
 import dev.fieldlab.probe.ui.ContextScreen
@@ -167,12 +168,45 @@ class FieldLabActivity : ComponentActivity() {
             val interrupted = if (restoredScreen == AppScreen.CAPTURE.routeKey || restoredScreen == AppScreen.REVIEW.routeKey) {
                 "An uncommitted capture draft was cleared when the process restarted. Start a fresh capture."
             } else null
+            val restoredIntent: CaptureIntent? = when (savedInstanceState.getString(KEY_INTENT_KIND)) {
+                "single" -> {
+                    val rm = savedInstanceState.getString(KEY_INTENT_ROOM)
+                    val pt = savedInstanceState.getString(KEY_INTENT_POINT)
+                    val lbl = savedInstanceState.getString(KEY_INTENT_LABEL)
+                    val rev = savedInstanceState.getInt(KEY_INTENT_GEOM_REV, 1)
+                    if (rm != null && pt != null && lbl != null) CaptureIntent.SinglePoint(rm, rev, pt, lbl) else null
+                }
+                "guided" -> {
+                    val pid = savedInstanceState.getString(KEY_INTENT_PASS)
+                    val sid = savedInstanceState.getString(KEY_INTENT_STOP)
+                    val rm = savedInstanceState.getString(KEY_INTENT_ROOM)
+                    val pt = savedInstanceState.getString(KEY_INTENT_POINT)
+                    val lbl = savedInstanceState.getString(KEY_INTENT_LABEL)
+                    if (pid != null && sid != null && rm != null && pt != null && lbl != null) {
+                        CaptureIntent.GuidedStop(
+                            passId = pid,
+                            passRevision = savedInstanceState.getInt(KEY_INTENT_PASS_REV, 1),
+                            stopId = sid,
+                            roomId = rm,
+                            geometryRev = savedInstanceState.getInt(KEY_INTENT_GEOM_REV, 1),
+                            pointId = pt,
+                            pointLabel = lbl,
+                            stopOrdinal = savedInstanceState.getInt(KEY_INTENT_ORDINAL, 1),
+                            totalStops = savedInstanceState.getInt(KEY_INTENT_TOTAL, 1),
+                            role = savedInstanceState.getString(KEY_INTENT_ROLE) ?: "point",
+                            direction = savedInstanceState.getString(KEY_INTENT_DIR) ?: "forward"
+                        )
+                    } else null
+                }
+                else -> null
+            }
             controller.restoreSavedSelection(
                 screenKey = restoredScreen,
                 roomId = savedInstanceState.getString(KEY_ROOM_ID),
                 passId = savedInstanceState.getString(KEY_PASS_ID),
                 compareVisitId = savedInstanceState.getString(KEY_COMPARE_VISIT_ID),
-                interruptedNotice = interrupted
+                interruptedNotice = interrupted,
+                restoredIntent = restoredIntent
             )
         }
 
@@ -266,10 +300,12 @@ class FieldLabActivity : ComponentActivity() {
                                 selectedPointId = uiState.selectedPointId,
                                 selectedPointLabel = uiState.selectedPointLabel,
                                 routeKind = uiState.selectedRouteKind,
+                                captureIntent = uiState.captureIntent,
                                 abaPointAId = uiState.abaPointAId,
                                 abaPointBId = uiState.abaPointBId,
                                 settleSeconds = uiState.settleSeconds,
                                 activePassProjection = uiState.activePassProjection,
+                                statusMessage = uiState.lastStatusMessage,
                                 onCreateRoom = { alias, isGrid, size -> controller.createRoom(alias, isGrid, size) },
                                 onAddLandmark = { lbl, isRef -> controller.addLandmarkPoint(lbl, isRef) },
                                 onSelectRoom = { controller.selectRoom(it) },
@@ -278,6 +314,7 @@ class FieldLabActivity : ComponentActivity() {
                                 onSelectAbaPoints = { a, b -> controller.selectAbaPoints(a, b) },
                                 onSelectSettleSeconds = { controller.selectSettleSeconds(it) },
                                 onStartPass = { controller.startNewPass(it) },
+                                onResumePass = { controller.resumeGuidedPass(it) },
                                 onBeginCapture = { pose, marker, heightCm, mounting, surface, ret, rating, willing, note ->
                                     controller.beginCapture(pose, marker, heightCm, mounting, surface, ret, rating, willing, note)
                                 },
@@ -422,6 +459,30 @@ class FieldLabActivity : ComponentActivity() {
         outState.putString(KEY_ROOM_ID, s.selectedRoomId)
         outState.putString(KEY_PASS_ID, s.activePassId)
         outState.putString(KEY_COMPARE_VISIT_ID, s.compareVisitId)
+        when (val ci = s.captureIntent) {
+            is CaptureIntent.SinglePoint -> {
+                outState.putString(KEY_INTENT_KIND, "single")
+                outState.putString(KEY_INTENT_ROOM, ci.roomId)
+                outState.putInt(KEY_INTENT_GEOM_REV, ci.geometryRev)
+                outState.putString(KEY_INTENT_POINT, ci.pointId)
+                outState.putString(KEY_INTENT_LABEL, ci.pointLabel)
+            }
+            is CaptureIntent.GuidedStop -> {
+                outState.putString(KEY_INTENT_KIND, "guided")
+                outState.putString(KEY_INTENT_PASS, ci.passId)
+                outState.putInt(KEY_INTENT_PASS_REV, ci.passRevision)
+                outState.putString(KEY_INTENT_STOP, ci.stopId)
+                outState.putString(KEY_INTENT_ROOM, ci.roomId)
+                outState.putInt(KEY_INTENT_GEOM_REV, ci.geometryRev)
+                outState.putString(KEY_INTENT_POINT, ci.pointId)
+                outState.putString(KEY_INTENT_LABEL, ci.pointLabel)
+                outState.putInt(KEY_INTENT_ORDINAL, ci.stopOrdinal)
+                outState.putInt(KEY_INTENT_TOTAL, ci.totalStops)
+                outState.putString(KEY_INTENT_ROLE, ci.role)
+                outState.putString(KEY_INTENT_DIR, ci.direction)
+            }
+            null -> Unit
+        }
     }
 
     override fun onResume() {
@@ -457,5 +518,17 @@ class FieldLabActivity : ComponentActivity() {
         private const val KEY_ROOM_ID = "fieldlab_room_id"
         private const val KEY_PASS_ID = "fieldlab_pass_id"
         private const val KEY_COMPARE_VISIT_ID = "fieldlab_compare_visit_id"
+        private const val KEY_INTENT_KIND = "fieldlab_intent_kind"
+        private const val KEY_INTENT_ROOM = "fieldlab_intent_room"
+        private const val KEY_INTENT_GEOM_REV = "fieldlab_intent_geom_rev"
+        private const val KEY_INTENT_POINT = "fieldlab_intent_point"
+        private const val KEY_INTENT_LABEL = "fieldlab_intent_label"
+        private const val KEY_INTENT_PASS = "fieldlab_intent_pass"
+        private const val KEY_INTENT_PASS_REV = "fieldlab_intent_pass_rev"
+        private const val KEY_INTENT_STOP = "fieldlab_intent_stop"
+        private const val KEY_INTENT_ORDINAL = "fieldlab_intent_ordinal"
+        private const val KEY_INTENT_TOTAL = "fieldlab_intent_total"
+        private const val KEY_INTENT_ROLE = "fieldlab_intent_role"
+        private const val KEY_INTENT_DIR = "fieldlab_intent_dir"
     }
 }

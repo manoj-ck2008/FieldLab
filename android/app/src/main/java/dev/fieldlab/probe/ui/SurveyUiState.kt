@@ -33,6 +33,39 @@ data class LockedMapScale(
     val quantity: String
 )
 
+/**
+ * Explicit capture intent decoupled from whatever pass is merely being viewed on Map/History (F12).
+ * Single-point captures resolve strictly by (roomId, geometryRev, pointId) and are NEVER redirected
+ * by an unfinished guided pass; guided stops resolve strictly by (passId, passRevision, stopId).
+ */
+sealed interface CaptureIntent {
+    val roomId: String
+    val geometryRev: Int
+    val pointId: String
+    val pointLabel: String
+
+    data class SinglePoint(
+        override val roomId: String,
+        override val geometryRev: Int,
+        override val pointId: String,
+        override val pointLabel: String
+    ) : CaptureIntent
+
+    data class GuidedStop(
+        val passId: String,
+        val passRevision: Int,
+        val stopId: String,
+        override val roomId: String,
+        override val geometryRev: Int,
+        override val pointId: String,
+        override val pointLabel: String,
+        val stopOrdinal: Int,
+        val totalStops: Int,
+        val role: String,
+        val direction: String
+    ) : CaptureIntent
+}
+
 sealed interface UiEffect {
     val id: Long
     data class Navigate(override val id: Long, val screen: AppScreen, val visitId: String? = null) : UiEffect
@@ -61,6 +94,7 @@ data class SurveyUiState(
     val selectedPointId: String? = null,
     val selectedPointLabel: String = "B2",
     val selectedRouteKind: RouteKind = RouteKind.SINGLE,
+    val captureIntent: CaptureIntent? = null,
     val abaPointAId: String? = null,
     val abaPointBId: String? = null,
     val settleSeconds: Int = 2,

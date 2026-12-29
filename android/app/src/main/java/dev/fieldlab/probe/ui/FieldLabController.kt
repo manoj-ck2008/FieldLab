@@ -142,7 +142,8 @@ class FieldLabController(
         roomId: String?,
         passId: String?,
         compareVisitId: String?,
-        interruptedNotice: String? = null
+        interruptedNotice: String? = null,
+        restoredIntent: CaptureIntent? = null
     ) {
         val restoredScreen = AppScreen.entries.firstOrNull { it.routeKey == screenKey } ?: AppScreen.START
         val safeScreen = if (restoredScreen == AppScreen.CAPTURE && coordinator.snapshot().phase == CapturePhase.IDLE) {
@@ -154,9 +155,16 @@ class FieldLabController(
         _state.update {
             it.copy(
                 screen = safeScreen,
-                selectedRoomId = roomId ?: it.selectedRoomId,
+                selectedRoomId = restoredIntent?.roomId ?: roomId ?: it.selectedRoomId,
                 activePassId = passId ?: it.activePassId,
                 compareVisitId = compareVisitId ?: it.compareVisitId,
+                captureIntent = restoredIntent ?: it.captureIntent,
+                selectedPointId = restoredIntent?.pointId ?: it.selectedPointId,
+                selectedPointLabel = restoredIntent?.pointLabel ?: it.selectedPointLabel,
+                selectedRouteKind = when (restoredIntent) {
+                    is CaptureIntent.SinglePoint -> RouteKind.SINGLE
+                    else -> it.selectedRouteKind
+                },
                 exportPreview = null,
                 interruptedDraftNotice = interruptedNotice ?: it.interruptedDraftNotice
             )
@@ -217,18 +225,93 @@ class FieldLabController(
                 selectedRoomId = roomId,
                 activePassId = null,
                 activePassProjection = null,
-                selectedPointId = null
+                selectedPointId = null,
+                captureIntent = null
             )
         }
         reloadWorkspace()
     }
 
     fun selectPoint(pointId: String?, label: String) {
-        _state.update { it.copy(selectedPointId = pointId, selectedPointLabel = label) }
+        _state.update { cur ->
+            val rm = cur.activeRoom
+            val resolvedPoint = when {
+                pointId != null -> cur.points.firstOrNull { it.pointId == pointId }
+                else -> cur.points.firstOrNull { it.label == label }
+            }
+            val nextIntent = if (rm != null && resolvedPoint != null) {
+                CaptureIntent.SinglePoint(rm.roomId, rm.currentGeometryRev, resolvedPoint.pointId, resolvedPoint.label)
+            } else {
+                null
+            }
+            cur.copy(
+                selectedPointId = resolvedPoint?.pointId ?: pointId,
+                selectedPointLabel = resolvedPoint?.label ?: label,
+                selectedRouteKind = RouteKind.SINGLE,
+                captureIntent = nextIntent
+            )
+        }
     }
 
     fun selectRouteKind(kind: RouteKind) {
-        _state.update { it.copy(selectedRouteKind = kind) }
+        _state.update { cur ->
+            val nextIntent = if (kind == RouteKind.SINGLE) {
+                val rm = cur.activeRoom
+                val pt = cur.points.firstOrNull { it.pointId == cur.selectedPointId }
+                    ?: cur.points.firstOrNull { it.label == cur.selectedPointLabel }
+                if (rm != null && pt != null) {
+                    CaptureIntent.SinglePoint(rm.roomId, rm.currentGeometryRev, pt.pointId, pt.label)
+                } else null
+            } else {
+                cur.captureIntent as? CaptureIntent.GuidedStop
+            }
+            cur.copy(selectedRouteKind = kind, captureIntent = nextIntent)
+        }
+    }
+
+    fun resumeGuidedPass(passId: String) {
+        ioExecutor(Runnable {
+            val proj = passStore.loadPassMapProjection(passId)
+            val summary = proj?.summary
+            val nextStop = summary?.nextStop
+            if (summary == null || nextStop == null) {
+                postStatus("Selected pass has no pending stops to resume.")
+                return@Runnable
+            }
+            val pts = visitStore.listPoints(summary.pass.roomId, summary.pass.geometryRev)
+            val pt = pts.firstOrNull { it.pointId == nextStop.pointId }
+            if (pt == null) {
+                postStatus("Pass stop point is no longer available in room geometry.")
+                return@Runnable
+            }
+            val intent = CaptureIntent.GuidedStop(
+                passId = summary.pass.passId,
+                passRevision = summary.pass.revision,
+                stopId = nextStop.stopId,
+                roomId = summary.pass.roomId,
+                geometryRev = summary.pass.geometryRev,
+                pointId = pt.pointId,
+                pointLabel = pt.label,
+                stopOrdinal = nextStop.ordinal,
+                totalStops = summary.totalStops,
+                role = nextStop.role,
+                direction = summary.pass.direction
+            )
+            uiDispatcher(Runnable {
+                _state.update {
+                    it.copy(
+                        selectedRoomId = summary.pass.roomId,
+                        activePassId = summary.pass.passId,
+                        selectedRouteKind = summary.pass.routeKind,
+                        selectedPointId = pt.pointId,
+                        selectedPointLabel = pt.label,
+                        captureIntent = intent,
+                        screen = AppScreen.SETUP
+                    )
+                }
+            })
+            reloadWorkspace()
+        })
     }
 
     fun selectAbaPoints(pointAId: String?, pointBId: String?) {
@@ -395,9 +478,46 @@ class FieldLabController(
                     PassReducer.planSingle(target)
                 }
             }
+            if (routeKind == RouteKind.SINGLE) {
+                val target = pts.firstOrNull { it.pointId == pointIdOverride }
+                    ?: pts.firstOrNull { it.pointId == _state.value.selectedPointId }
+                    ?: pts.firstOrNull { it.label == _state.value.selectedPointLabel }
+                    ?: pts.first()
+                val singleIntent = CaptureIntent.SinglePoint(rm.roomId, rm.currentGeometryRev, target.pointId, target.label)
+                uiDispatcher(Runnable {
+                    _state.update {
+                        it.copy(
+                            selectedRoomId = rm.roomId,
+                            selectedRouteKind = RouteKind.SINGLE,
+                            selectedPointId = target.pointId,
+                            selectedPointLabel = target.label,
+                            captureIntent = singleIntent,
+                            screen = AppScreen.SETUP
+                        )
+                    }
+                })
+                reloadWorkspace()
+                return@Runnable
+            }
             val created = passStore.createPass(rm.roomId, rm.currentGeometryRev, routeKind, planned)
             val firstStop = created.nextStop
-            val firstLabel = pts.firstOrNull { it.pointId == firstStop?.pointId }?.label ?: _state.value.selectedPointLabel
+            val firstPt = pts.firstOrNull { it.pointId == firstStop?.pointId }
+            val firstLabel = firstPt?.label ?: _state.value.selectedPointLabel
+            val guidedIntent = if (firstStop != null && firstPt != null) {
+                CaptureIntent.GuidedStop(
+                    passId = created.pass.passId,
+                    passRevision = created.pass.revision,
+                    stopId = firstStop.stopId,
+                    roomId = rm.roomId,
+                    geometryRev = rm.currentGeometryRev,
+                    pointId = firstPt.pointId,
+                    pointLabel = firstPt.label,
+                    stopOrdinal = firstStop.ordinal,
+                    totalStops = created.totalStops,
+                    role = firstStop.role,
+                    direction = created.pass.direction
+                )
+            } else null
             uiDispatcher(Runnable {
                 _state.update {
                     it.copy(
@@ -406,6 +526,7 @@ class FieldLabController(
                         selectedRouteKind = routeKind,
                         selectedPointId = firstStop?.pointId,
                         selectedPointLabel = firstLabel,
+                        captureIntent = guidedIntent,
                         screen = AppScreen.SETUP
                     )
                 }
@@ -459,28 +580,111 @@ class FieldLabController(
         comfortNote: String
     ) {
         val cur = _state.value
+        val explicitIntent = cur.captureIntent
         ioExecutor(Runnable {
-            val rm = cur.activeRoom ?: visitStore.createRoom("Default Room", isGrid = true).also {
-                visitStore.ensureDefault3x3Grid(it.roomId, it.currentGeometryRev)
+            // Resolve capture target STRICTLY from explicit CaptureIntent (F12).
+            // Never redirect a SinglePoint capture to an unfinished guided pass, and never invent a replacement point!
+            val resolved: ResolvedCaptureTarget = when (explicitIntent) {
+                is CaptureIntent.SinglePoint -> {
+                    val rm = visitStore.listRooms().firstOrNull { it.roomId == explicitIntent.roomId }
+                    if (rm == null) {
+                        postStatus("Capture rejected: room ${explicitIntent.roomId} no longer exists.")
+                        return@Runnable
+                    }
+                    val pts = visitStore.listPoints(explicitIntent.roomId, explicitIntent.geometryRev)
+                    val pt = pts.firstOrNull { it.pointId == explicitIntent.pointId }
+                    if (pt == null) {
+                        postStatus("Capture rejected: point ${explicitIntent.pointLabel} is stale or missing in geometry rev ${explicitIntent.geometryRev}.")
+                        return@Runnable
+                    }
+                    val single = passStore.createPass(rm.roomId, explicitIntent.geometryRev, RouteKind.SINGLE, PassReducer.planSingle(pt))
+                    val st = single.stops.first()
+                    ResolvedCaptureTarget(
+                        room = rm,
+                        geometryRev = explicitIntent.geometryRev,
+                        point = pt,
+                        passId = single.pass.passId,
+                        stopId = st.stopId,
+                        passRole = st.role,
+                        passDirection = single.pass.direction,
+                        passRevision = single.pass.revision,
+                        keepViewedPassId = cur.activePassId
+                    )
+                }
+                is CaptureIntent.GuidedStop -> {
+                    val proj = passStore.loadPassMapProjection(explicitIntent.passId)
+                    val summary = proj?.summary
+                    if (summary == null ||
+                        summary.pass.roomId != explicitIntent.roomId ||
+                        summary.pass.geometryRev != explicitIntent.geometryRev ||
+                        summary.pass.revision != explicitIntent.passRevision
+                    ) {
+                        postStatus("Capture rejected: guided pass changed or is stale (expected rev ${explicitIntent.passRevision}).")
+                        return@Runnable
+                    }
+                    val stop = summary.stops.firstOrNull { it.stopId == explicitIntent.stopId }
+                    if (stop == null || stop.state != StopState.PENDING || stop.pointId != explicitIntent.pointId) {
+                        postStatus("Capture rejected: guided stop #${explicitIntent.stopOrdinal} is no longer pending.")
+                        return@Runnable
+                    }
+                    val rm = visitStore.listRooms().firstOrNull { it.roomId == summary.pass.roomId }
+                    val pt = visitStore.listPoints(summary.pass.roomId, summary.pass.geometryRev).firstOrNull { it.pointId == stop.pointId }
+                    if (rm == null || pt == null) {
+                        postStatus("Capture rejected: room or point for guided stop no longer exists.")
+                        return@Runnable
+                    }
+                    ResolvedCaptureTarget(
+                        room = rm,
+                        geometryRev = summary.pass.geometryRev,
+                        point = pt,
+                        passId = summary.pass.passId,
+                        stopId = stop.stopId,
+                        passRole = stop.role,
+                        passDirection = summary.pass.direction,
+                        passRevision = summary.pass.revision,
+                        keepViewedPassId = summary.pass.passId
+                    )
+                }
+                null -> {
+                    if (cur.selectedRouteKind != RouteKind.SINGLE) {
+                        postStatus("Create or resume a guided pass before capturing.")
+                        return@Runnable
+                    }
+                    val rm = cur.activeRoom ?: visitStore.listRooms().firstOrNull()
+                        ?: visitStore.createRoom("Default Room", isGrid = true).also {
+                            visitStore.ensureDefault3x3Grid(it.roomId, it.currentGeometryRev)
+                        }
+                    val pts = visitStore.listPoints(rm.roomId, rm.currentGeometryRev).ifEmpty {
+                        if (rm.isGrid) visitStore.ensureDefault3x3Grid(rm.roomId, rm.currentGeometryRev) else emptyList()
+                    }
+                    val pt = cur.selectedPointId?.let { id -> pts.firstOrNull { it.pointId == id } }
+                        ?: pts.firstOrNull { it.label == cur.selectedPointLabel }
+                    if (pt == null) {
+                        postStatus("Capture rejected: select a valid point in '${rm.alias}' before starting.")
+                        return@Runnable
+                    }
+                    val single = passStore.createPass(rm.roomId, rm.currentGeometryRev, RouteKind.SINGLE, PassReducer.planSingle(pt))
+                    val st = single.stops.first()
+                    ResolvedCaptureTarget(
+                        room = rm,
+                        geometryRev = rm.currentGeometryRev,
+                        point = pt,
+                        passId = single.pass.passId,
+                        stopId = st.stopId,
+                        passRole = st.role,
+                        passDirection = single.pass.direction,
+                        passRevision = single.pass.revision,
+                        keepViewedPassId = cur.activePassId
+                    )
+                }
             }
-            val pts = visitStore.listPoints(rm.roomId, rm.currentGeometryRev).ifEmpty {
-                visitStore.ensureDefault3x3Grid(rm.roomId, rm.currentGeometryRev)
-            }
-            val activePassSummary = cur.activePassId?.let { passStore.loadPassMapProjection(it)?.summary }
-            val nextStop = activePassSummary?.nextStop
-            val targetPoint = nextStop?.let { st -> pts.firstOrNull { it.pointId == st.pointId } }
-                ?: pts.firstOrNull { it.pointId == cur.selectedPointId }
-                ?: pts.firstOrNull { it.label == cur.selectedPointLabel }
-                ?: visitStore.upsertPoint(rm.roomId, rm.currentGeometryRev, cur.selectedPointLabel)
-
-            // Ensure a pass & stop exist for every capture so progress and references are durable (W04).
-            val (passId, stopId, passRole, passDir, passRev) = if (activePassSummary != null && nextStop != null && activePassSummary.pass.roomId == rm.roomId) {
-                Quint(activePassSummary.pass.passId, nextStop.stopId, nextStop.role, activePassSummary.pass.direction, activePassSummary.pass.revision)
-            } else {
-                val single = passStore.createPass(rm.roomId, rm.currentGeometryRev, RouteKind.SINGLE, PassReducer.planSingle(targetPoint))
-                val st = single.stops.first()
-                Quint(single.pass.passId, st.stopId, st.role, single.pass.direction, single.pass.revision)
-            }
+            val rm = resolved.room
+            val targetPoint = resolved.point
+            val passId = resolved.passId
+            val stopId = resolved.stopId
+            val passRole = resolved.passRole
+            val passDir = resolved.passDirection
+            val passRev = resolved.passRevision
 
             if (comfortRating != null) {
                 diaryStore.addEntry(
@@ -501,7 +705,7 @@ class FieldLabController(
                 attemptId = attemptId,
                 sessionId = "sess_$attemptId",
                 roomId = rm.roomId,
-                geometryRevision = rm.currentGeometryRev,
+                geometryRevision = resolved.geometryRev,
                 pointId = targetPoint.pointId,
                 mode = CaptureMode.MAGNETIC_CALIBRATED,
                 pose = PoseSpec(
@@ -528,7 +732,7 @@ class FieldLabController(
                 _state.update {
                     it.copy(
                         selectedRoomId = rm.roomId,
-                        activePassId = passId,
+                        activePassId = resolved.keepViewedPassId ?: it.activePassId,
                         selectedPointId = targetPoint.pointId,
                         selectedPointLabel = targetPoint.label
                     )
@@ -573,13 +777,19 @@ class FieldLabController(
             return
         }
         val lbl = _state.value.pointLabelsById[v.pointId] ?: _state.value.selectedPointLabel
+        val explicitSingle = CaptureIntent.SinglePoint(
+            roomId = v.roomId,
+            geometryRev = v.geometryRev,
+            pointId = v.pointId,
+            pointLabel = lbl
+        )
         _state.update {
             it.copy(
                 selectedRoomId = v.roomId,
                 selectedPointId = v.pointId,
                 selectedPointLabel = lbl,
                 selectedRouteKind = RouteKind.SINGLE,
-                activePassId = null,
+                captureIntent = explicitSingle,
                 screen = AppScreen.SETUP
             )
         }
@@ -1042,6 +1252,38 @@ class FieldLabController(
             )
             val cards = assembled.cards
 
+            // Refresh CaptureIntent strictly without ever substituting a pending pass for SinglePoint (F12).
+            val refreshedIntent: CaptureIntent? = when (val curIntent = snapReq.captureIntent) {
+                is CaptureIntent.SinglePoint -> {
+                    val exists = allPoints.firstOrNull {
+                        it.roomId == curIntent.roomId && it.geometryRev == curIntent.geometryRev && it.pointId == curIntent.pointId
+                    }
+                    exists?.let { curIntent.copy(pointLabel = it.label) }
+                }
+                is CaptureIntent.GuidedStop -> {
+                    val gProj = passStore.loadPassMapProjection(curIntent.passId)
+                    val gSummary = gProj?.summary
+                    val nextSt = gSummary?.nextStop
+                    if (gSummary != null && nextSt != null) {
+                        val ptLabel = labelMap[nextSt.pointId] ?: nextSt.pointId
+                        CaptureIntent.GuidedStop(
+                            passId = gSummary.pass.passId,
+                            passRevision = gSummary.pass.revision,
+                            stopId = nextSt.stopId,
+                            roomId = gSummary.pass.roomId,
+                            geometryRev = gSummary.pass.geometryRev,
+                            pointId = nextSt.pointId,
+                            pointLabel = ptLabel,
+                            stopOrdinal = nextSt.ordinal,
+                            totalStops = gSummary.totalStops,
+                            role = nextSt.role,
+                            direction = gSummary.pass.direction
+                        )
+                    } else null
+                }
+                null -> null
+            }
+
             // Discard obsolete read if another read started after this one (F12).
             if (readSeq.get() != readToken) return@Runnable
 
@@ -1061,6 +1303,9 @@ class FieldLabController(
                         passes = passes,
                         activePassId = chosenPassId,
                         activePassProjection = passProj,
+                        captureIntent = refreshedIntent,
+                        selectedPointId = refreshedIntent?.pointId ?: cur.selectedPointId,
+                        selectedPointLabel = refreshedIntent?.pointLabel ?: cur.selectedPointLabel,
                         allVisits = allVisits,
                         pointLabelsById = labelMap,
                         compareVisit = compareVisit,
@@ -1086,7 +1331,17 @@ class FieldLabController(
         uiDispatcher(Runnable { _state.update { it.copy(lastStatusMessage = message) } })
     }
 
-    private data class Quint<A, B, C, D, E>(val first: A, val second: B, val third: C, val fourth: D, val fifth: E)
+    private data class ResolvedCaptureTarget(
+        val room: dev.fieldlab.probe.data.RoomRecord,
+        val geometryRev: Int,
+        val point: dev.fieldlab.probe.data.PointRecord,
+        val passId: String,
+        val stopId: String,
+        val passRole: String,
+        val passDirection: String,
+        val passRevision: Int,
+        val keepViewedPassId: String?
+    )
 
     companion object {
         private const val KEEP_SENTINEL = "__KEEP__"
