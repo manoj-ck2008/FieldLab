@@ -163,7 +163,8 @@ inline bool extract_y_crop(const YPlaneView& view, GrayCrop& out) {
     if (view.crop_w <= 0 || view.crop_h <= 0 || view.crop_x < 0 || view.crop_y < 0) {
         return false;
     }
-    if (view.crop_x + view.crop_w > view.width || view.crop_y + view.crop_h > view.height) {
+    if (static_cast<std::int64_t>(view.crop_x) + static_cast<std::int64_t>(view.crop_w) > static_cast<std::int64_t>(view.width) ||
+        static_cast<std::int64_t>(view.crop_y) + static_cast<std::int64_t>(view.crop_h) > static_cast<std::int64_t>(view.height)) {
         return false;
     }
     if (view.rotation_deg != 0 && view.rotation_deg != 90 && view.rotation_deg != 180 && view.rotation_deg != 270) {

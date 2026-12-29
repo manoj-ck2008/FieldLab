@@ -155,5 +155,67 @@ int main() {
     auto ok75 = compare_pair(ref, ref, wipe_central(46));
     CHECK(ok75.status == ComparisonStatus::ok && ok75.matched_central_count == 75);
 
+    // 12. Exposure shift adverse cases.
+    // Small uniform offset (+4 luma) stays within Gauss-Newton RMS gate; large shift (+60) rejects cleanly.
+    GrayCrop expSmall = ref;
+    GrayCrop expLarge = ref;
+    GrayCrop expGainMild = ref;
+    GrayCrop expGainHigh = ref;
+    for (std::size_t i = 0; i < ref.luma.size(); ++i) {
+        expSmall.luma[i] = std::clamp(ref.luma[i] + 4.0f, 0.0f, 255.0f);
+        expLarge.luma[i] = std::clamp(ref.luma[i] + 60.0f, 0.0f, 255.0f);
+        expGainMild.luma[i] = std::clamp(ref.luma[i] * 1.03f, 0.0f, 255.0f);
+        expGainHigh.luma[i] = std::clamp(ref.luma[i] * 1.60f, 0.0f, 255.0f);
+    }
+    auto resExpSmall = compare_pair(ref, ref, expSmall);
+    CHECK(resExpSmall.status == ComparisonStatus::ok && resExpSmall.test_p90_px < 0.05);
+    CHECK(compare_pair(ref, ref, expLarge).status == ComparisonStatus::insufficient_border_inliers);
+    auto resGainMild = compare_pair(ref, ref, expGainMild);
+    CHECK(resGainMild.status == ComparisonStatus::ok && resGainMild.test_p90_px < 0.05);
+    CHECK(compare_pair(ref, ref, expGainHigh).status == ComparisonStatus::insufficient_border_inliers);
+
+    // 13. Compression-like quantization + bounded deterministic noise adverse cases.
+    GrayCrop compMild = ref;
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const float n = static_cast<float>(((x * 37 + y * 17) % 5) - 2);
+            const float q = std::round((ref.luma[static_cast<std::size_t>(y * W + x)] + n) / 4.0f) * 4.0f;
+            compMild.luma[static_cast<std::size_t>(y * W + x)] = std::clamp(q, 0.0f, 255.0f);
+        }
+    }
+    auto resCompMild = compare_pair(ref, ref, compMild);
+    CHECK(resCompMild.status == ComparisonStatus::ok && resCompMild.test_p90_px < 0.10);
+
+    // Heavy 8x8 block averaging + coarse quantization step 64 degrades gracefully (no crash/NaN).
+    GrayCrop compHeavy = ref;
+    for (int by = 0; by < H; by += 8) {
+        for (int bx = 0; bx < W; bx += 8) {
+            double sum = 0.0;
+            for (int y = by; y < by + 8; ++y)
+                for (int x = bx; x < bx + 8; ++x)
+                    sum += ref.luma[static_cast<std::size_t>(y * W + x)];
+            const float blk = std::clamp(std::round(static_cast<float>(sum / 64.0) / 64.0f) * 64.0f, 0.0f, 255.0f);
+            for (int y = by; y < by + 8; ++y)
+                for (int x = bx; x < bx + 8; ++x)
+                    compHeavy.luma[static_cast<std::size_t>(y * W + x)] = blk;
+        }
+    }
+    auto resCompHeavy = compare_pair(ref, ref, compHeavy);
+    CHECK(resCompHeavy.status != ComparisonStatus::ok);
+
+    // 14. Additional invalid Y-plane bounds/stride/rotation checks.
+    YPlaneView negStride = yv;
+    negStride.row_stride = -1;
+    CHECK(!extract_y_crop(negStride, ext));
+    YPlaneView zeroPixelStride = yv;
+    zeroPixelStride.pixel_stride = 0;
+    CHECK(!extract_y_crop(zeroPixelStride, ext));
+    YPlaneView badRot = yv;
+    badRot.rotation_deg = 45;
+    CHECK(!extract_y_crop(badRot, ext));
+    YPlaneView shortByOne = yv;
+    shortByOne.size = static_cast<std::size_t>((1 + 3 - 1) * rstride + (2 + 4 - 1) * pstride);
+    CHECK(!extract_y_crop(shortByOne, ext));
+
     std::cout << seen << " optics checks passed\n";
 }
