@@ -7,7 +7,7 @@
 [![Android: API 31-37 | 16 KB](https://img.shields.io/badge/Android-API%2031--37%20%7C%2016%20KB-3DDC84.svg)](#build-flavors)
 [![Core: C++20 | Kotlin](https://img.shields.io/badge/Core-C%2B%2B20%20%7C%20Kotlin-00599C.svg)](#under-the-hood)
 
-I write trash prompts. Half of this started as me wondering whether I could get a model to actually understand what I meant, hold a hard engineering line, and build something real instead of demo code. Think of FieldLab as a stress test for that idea, and an offline Android room-survey tool that came out the other side.
+FieldLab is a strictly offline Android room-survey tool. No accounts, no cloud sync, no internet permission, and no pretending a phone sensor is lab gear. If a reading is noisy, bumped, or unverified on real hardware, FieldLab tells you plainly instead of slapping a green badge on it.
 
 ## What It Actually Does
 
