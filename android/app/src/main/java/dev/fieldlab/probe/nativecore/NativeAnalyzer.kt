@@ -39,6 +39,7 @@ object QualityBits {
     const val TOO_SHORT = 1 shl 5
     const val ILL_CONDITIONED = 1 shl 6
     const val UNKNOWN_ACCURACY = 1 shl 7
+    const val FLAGS_UNAVAILABLE = 1 shl 8
 }
 
 class NativeAnalyzer(
@@ -196,7 +197,8 @@ class NativeAnalyzer(
         }
         val raw = transport.analyseMagV2(requestedAbiVersion, valid.safeBuffer, count, reuse)
             ?: return errorResult(FailureCategory.UNEXPECTED_ABI_OUTPUT, "Native v2 bridge returned null.")
-        val flags = transport.analyseMagV2Flags(requestedAbiVersion, valid.safeBuffer, count).coerceAtLeast(0)
+        val rawFlags = transport.analyseMagV2Flags(requestedAbiVersion, valid.safeBuffer, count)
+        val flags = if (rawFlags < 0) QualityBits.FLAGS_UNAVAILABLE else rawFlags
         return decodeV2(raw, flags)
     }
 

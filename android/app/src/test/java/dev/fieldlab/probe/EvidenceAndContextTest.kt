@@ -72,22 +72,31 @@ class EvidenceAndContextTest {
 
     @Test
     fun comparisonEngineReproducesSection14WorkedFixtureAndGuards() {
-        fun visit(id: String, valUt: Double?, ts: Long, pose: String = "flat", state: FieldState = FieldState.DERIVED) =
+        fun visit(id: String, valUt: Double?, ts: Long, pose: String = "flat", state: FieldState = FieldState.DERIVED, passId: String? = "pass1") =
             ComparableVisitReading(
                 readingId = id, visitId = "v_$id", roomId = "r1", geometryRev = 1, pointId = "B3",
                 profileId = "ce4", mode = "mag_cal", quantity = "magnetic_total_median", unit = "uT",
                 pose = pose, heightConvention = "table", conditionsSignature = "bat-50",
-                processingRev = "core-2", fieldState = state, value = valUt, timestampNs = ts
+                processingRev = "core-2", fieldState = state, value = valUt, timestampNs = ts,
+                passId = passId
             )
-        val past = listOf(visit("p1", 41.0, 10), visit("p2", 41.2, 20), visit("p3", 41.4, 30))
-        val cur = visit("cur", 44.6, 40)
+        val past = listOf(visit("p1", 41.0, 10, passId = "p0"), visit("p2", 41.2, 20, passId = "p0b"), visit("p3", 41.4, 30, passId = "p0c"))
+        val cur = visit("cur", 44.6, 40, passId = "pass1")
         val refs = listOf(
-            visit("rs", 40.0, 38).copy(pointId = "B2", isReference = true, referenceRole = "reference_start"),
-            visit("re", 42.9, 42).copy(pointId = "B2", isReference = true, referenceRole = "reference_end")
+            visit("rs", 40.0, 38, passId = "pass1").copy(pointId = "B2", isReference = true, referenceRole = "reference_start", stopOrdinal = 1),
+            visit("re", 42.9, 42, passId = "pass1").copy(pointId = "B2", isReference = true, referenceRole = "reference_end", stopOrdinal = 11)
         )
 
         // Worked fixture with example validated floor 0.4 -> median 41.2, delta +3.4, MAD 0.2, scale 0.4, index 8.5, ref +2.9.
-        val res = ComparisonEngine.compare(cur, past, refs, validatedRepeatabilityFloor = 0.4, referenceStabilityBand = 1.0)
+        val res = ComparisonEngine.compare(
+            cur, past, refs,
+            validatedRepeatabilityFloor = 0.4,
+            referenceStabilityBand = 1.0,
+            request = dev.fieldlab.probe.evidence.ComparisonRequest(
+                currentReadingId = cur.readingId,
+                referenceScope = dev.fieldlab.probe.evidence.ReferenceScope.RETROSPECTIVE_COMPLETE_PASS
+            )
+        )
         assertTrue(res.matched)
         assertEquals(41.2, res.baselineMedian!!, 1e-12)
         assertEquals(3.4, res.rawDelta!!, 1e-12)
